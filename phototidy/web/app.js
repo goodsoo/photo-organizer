@@ -126,6 +126,25 @@ async function pollState() {
   renderBand();
   if (route === 'start') updateStartLive();
   if (route === 'people') updatePeopleLive();
+  paintJobLocks();
+}
+
+// F14: 분석 중엔 옮기기·xmp 기록·되돌리기를 막는다(서버도 409 job_running). 버림/남김 표시는 그대로 된다.
+const analyzing = () => !!(S?.job?.running && S.job.kind === 'analyze');
+function paintJobLocks() {
+  const busy = analyzing();
+  const mb = $('moveBtn');
+  if (mb) mb.disabled = busy || !C.basket?.count;
+  const why = $('moveWhy');
+  if (why) { why.hidden = !busy; why.textContent = busy ? '분석이 끝난 뒤에 옮길 수 있어요' : ''; }
+  const xb = $('xmpBtn');
+  if (xb) xb.disabled = busy || !(P.preview?.photos);
+  const xw = $('xmpWhy');
+  if (xw) { xw.hidden = !busy; xw.textContent = busy ? '분석이 끝난 뒤에 기록할 수 있어요' : ''; }
+  document.querySelectorAll('[data-undo], [data-xundo]').forEach((b) => {
+    if (busy) { b.disabled = true; b.dataset.lock = '1'; b.title = '분석이 끝난 뒤에 되돌릴 수 있어요'; }
+    else if (b.dataset.lock) { b.disabled = false; delete b.dataset.lock; b.title = ''; }
+  });
 }
 
 function renderTop() {
@@ -635,6 +654,7 @@ function paintBasket() {
   if (!b) return;
   $('basketCount').innerHTML = `<span class="lbl">버림</span><span class="big">${n(b.count)}장</span><span class="gb">${gb(b.bytes)}</span>`;
   $('moveBtn').disabled = !b.count;
+  paintJobLocks();
 }
 function clearDone() {
   if (!$('basketDone').hidden) { $('basketDone').hidden = true; }
@@ -894,8 +914,10 @@ function paintXmpSlot(ready) {
   if (!ready || !pv) { slot.innerHTML = ''; return; }
   const k = pv.photos || 0;
   slot.innerHTML = `<span class="muted small tnum">${k ? `기록 대기 사진 ${n(k)}장` : '기록할 이름 없음'}</span>
+    <span class="muted small" id="xmpWhy" hidden></span>
     <button type="button" class="btn ${k ? 'primary' : ''}" id="xmpBtn" ${k ? '' : 'disabled'}>xmp 에 기록</button>`;
   $('xmpBtn')?.addEventListener('click', openXmpDialog);
+  paintJobLocks();
 }
 
 function personsTable(persons, title, emptyText) {
@@ -1317,6 +1339,7 @@ async function renderHistory() {
       <table><thead><tr><th>묶음</th><th>파일</th><th>내용</th></tr></thead><tbody>
       ${rec.map((r) => `<tr><td class="tnum">${esc(r.batch)}</td><td>${esc(r.rel)}</td><td>${esc(r.text || r.kind)}</td></tr>`).join('')}</tbody></table></section>` : ''}`;
   $('histBody').querySelectorAll('.disclose').forEach((b) => b.addEventListener('click', () => toggleBatch(b)));
+  paintJobLocks();
   $('histBody').querySelectorAll('[data-undo]').forEach((b) => b.addEventListener('click', () => { b.disabled = true; undoMove(b.dataset.undo, false); }));
   $('histBody').querySelectorAll('[data-xundo]').forEach((b) => b.addEventListener('click', async () => {
     b.disabled = true;

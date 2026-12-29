@@ -27,7 +27,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 from . import candidates, config, preflight
-from .db import open_db
+from .db import MOVED_DONE_IDS_SQL, MOVED_IDS_SQL, open_db
 from .jobs import APP_ROOT, JobRunner, load_faces, scope_item_ids
 from .scan import Scope, is_excluded_dir, nfc
 
@@ -296,7 +296,7 @@ class App:
         if db is not None and self.offline_reason() is None:
             sc = self.scope_obj()
             c = db.conn()
-            moved = {r[0] for r in c.execute("SELECT DISTINCT item_id FROM moves WHERE state IN ('intent','done')")}
+            moved = {r[0] for r in c.execute(MOVED_IDS_SQL)}
             out["items"] = sum(1 for r in c.execute("SELECT rel FROM items WHERE gone=0") if sc.covers_file(r["rel"]))
             out["candidates"] = candidates.count_candidates(db, sc)["candidates"]
             out["decided_drop"] = sum(1 for r in c.execute(
@@ -592,12 +592,22 @@ class App:
         b.pop("ids", None)
         return b
 
+    def analyzing(self) -> bool:
+        """분석 작업이 도는 중인가(모델 받기는 파일을 안 건드리니 제외)."""
+        return bool(self.job and self.job.running() and self.job.snapshot().get("kind") == "analyze")
+
+    def _no_analysis(self, what: str) -> None:
+        """F14: 분석 중엔 파일을 옮기거나 xmp 를 쓰지 않는다(분석이 같은 파일을 읽는 중). mutex 안에서 부른다."""
+        if self.analyzing():
+            raise ApiError(409, "job_running", f"분석이 끝난 뒤에 {what} 수 있어요")
+
     def move(self, token) -> dict:
         mv = _need(load_moves(), "이동")
         db = self.need_db()
         if not isinstance(token, str) or not token:
             raise ApiError(400, "no_token", "confirm_token 이 필요합니다")
         with self.mutex:
+            self._no_analysis("옮길")
             try:
                 res = mv.move_batch(db, self.root, token)
             except mv.MoveRejected as e:
@@ -655,6 +665,7 @@ class App:
         if not isinstance(batch, str) or not batch:
             raise ApiError(400, "bad_batch", "batch 가 필요합니다")
         with self.mutex:
+            self._no_analysis("되돌릴")
             if not db.conn().execute("SELECT 1 FROM moves WHERE batch=? AND state='done' LIMIT 1",
                                      (batch,)).fetchone():
                 raise ApiError(400, "not_undoable", "되돌릴 수 없는 묶음입니다")
@@ -785,6 +796,7 @@ class App:
         f = self.faces_mod()
         db = self.need_db()
         with self.mutex:
+            self._no_analysis("기록할")
             res = f.xmp_write_batch(db, self.root, self.scope)
         cf = [{"rel": x.get("rel"), "xmp_name": x.get("existing_name"), "app_name": x.get("name")}
               for x in res.get("conflicts", [])]
@@ -867,7 +879,7 @@ def _safe_rel(path: str) -> str:
 
 
 def _moved(db) -> set[int]:
-    return {r[0] for r in db.conn().execute("SELECT DISTINCT item_id FROM moves WHERE state IN ('intent','done')")}
+    return {r[0] for r in db.conn().execute(MOVED_IDS_SQL)}
 
 
 def all_dropped_groups(db, scope: Scope | None = None) -> int:
@@ -883,7 +895,7 @@ def all_dropped(db, scope: Scope | None = None) -> tuple[int, set[int]]:
     if scope is not None:
         in_scope = {r[0] for r in c.execute("SELECT id, rel FROM items WHERE gone=0") if scope.covers_file(r[1])}
     kinds = config.MOVE_GUARD_GROUP_KINDS
-    moved = {r[0] for r in c.execute("SELECT DISTINCT item_id FROM moves WHERE state='done'")}
+    moved = {r[0] for r in c.execute(MOVED_DONE_IDS_SQL)}
     drop = {r[0] for r in c.execute("SELECT item_id FROM decisions WHERE state='drop'")}
     gone = {r[0] for r in c.execute("SELECT id FROM items WHERE gone=1")}
     mem: dict[int, list[int]] = {}
@@ -1103,7 +1115,9 @@ def make_handler(app: App):
                 steps = b.get("steps")
                 if steps is not None and not (isinstance(steps, list) and all(isinstance(s, str) for s in steps)):
                     raise ApiError(400, "bad_steps", "steps 는 단계 이름 목록")
-                if not app.job.start(steps):
+                with app.mutex:                          # 옮기기·xmp 쓰기 도중엔 시작하지 않게(F14)
+                    started = app.job.start(steps)
+                if not started:
                     raise ApiError(409, "job_running", "이미 작업 중입니다")
                 return self._json(200, {"job": app.job.snapshot()})
             if p == "/api/cancel":
@@ -1142,6 +1156,7 @@ def make_handler(app: App):
             if p == "/api/xmp/undo":
                 f = app.faces_mod()
                 with app.mutex:
+                    app._no_analysis("되돌릴")
                     return self._json(200, f.xmp_undo_batch(app.need_db(), app.root, b.get("batch") or ""))
             return self._err(404, "not_found", "없는 경로")
 

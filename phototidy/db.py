@@ -19,6 +19,16 @@ from typing import Iterator
 
 from . import config
 
+# 휴지 쪽에 있어 화면·후보·바구니·xmp 에서 숨길 항목(F15).
+# done 행이 있으면 숨기되, 같은 묶음에 이미 되돌린(undone) 행이 있고 남은 done 행이 대표(src = 지금 items.rel)가
+# 아니면 숨기지 않는다 — 대표는 원위치로 돌아왔는데 동반(MOV·xmp)만 휴지에 남은 경우(항목이 영구히 숨지 않게).
+_MOVED_DONE_COND = ("mv.state='done' AND (mv.src=mi.rel OR NOT EXISTS (SELECT 1 FROM moves u "
+                    "WHERE u.batch=mv.batch AND u.item_id=mv.item_id AND u.state='undone'))")
+MOVED_IDS_SQL = ("SELECT DISTINCT mv.item_id FROM moves mv JOIN items mi ON mi.id=mv.item_id "
+                 "WHERE mv.state='intent' OR (" + _MOVED_DONE_COND + ")")
+MOVED_DONE_IDS_SQL = ("SELECT DISTINCT mv.item_id FROM moves mv JOIN items mi ON mi.id=mv.item_id "
+                      "WHERE " + _MOVED_DONE_COND)
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 

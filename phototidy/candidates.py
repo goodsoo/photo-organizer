@@ -15,6 +15,7 @@ from typing import Callable
 
 from . import config, quality, xmp
 from .common import abs_path, cancelled, ensure_tables
+from .db import MOVED_DONE_IDS_SQL
 from .meta import run_meta, taken_naive
 from .scan import Scope
 from .thumbs import run_thumbs
@@ -194,7 +195,7 @@ def _load_rows(db, scope: Scope) -> list[dict]:
          "(SELECT COUNT(*) FROM companions c WHERE c.item_id=i.id AND c.role IN ('raw','edit','live')) AS nrich, "
          "EXISTS(SELECT 1 FROM steps s WHERE s.item_id=i.id AND s.step='quality') AS q_done "
          "FROM items i LEFT JOIN quality q ON q.item_id=i.id LEFT JOIN item_meta m ON m.item_id=i.id "
-         "WHERE i.gone=0 AND NOT EXISTS (SELECT 1 FROM moves mv WHERE mv.item_id=i.id AND mv.state='done')")
+         "WHERE i.gone=0 AND i.id NOT IN (" + MOVED_DONE_IDS_SQL + ")")    # 대표가 휴지에 있을 때만 숨김(F15)
     return [dict(r) for r in db.conn().execute(q) if scope.covers_file(r["rel"])]
 
 
@@ -385,7 +386,7 @@ _SURE_SQL = """(CASE
 # 범위 안(scope)·삭제 안 됨·이동 안 됨 이유 행 + sure 계산 (한 번의 쿼리용 조각)
 _RS_SQL = ("SELECT r.item_id AS item_id, r.reason AS reason, COALESCE(r.score,0.0) AS score, i.rel AS rel, "
            + _SURE_SQL + " AS sure FROM reasons r JOIN items i ON i.id=r.item_id "
-           "WHERE i.gone=0 AND i.id NOT IN (SELECT item_id FROM moves WHERE state='done') AND tidy_in_scope(i.folder)")
+           "WHERE i.gone=0 AND i.id NOT IN (" + MOVED_DONE_IDS_SQL + ") AND tidy_in_scope(i.folder)")
 
 
 def _bind_scope(db, sc: Scope) -> None:

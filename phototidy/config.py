@@ -184,3 +184,6 @@ FREE_BLOCK_BYTES = 50 * 1024 ** 2        # 이 미만이면 시작 불가(그 �
 THUMB_EST_BYTES = 200_000                # 사진 한 장당 썸네일 예상 용량(1024px JPEG, 추정치)
 MOVE_SKIP_SHOW = 20                      # 옮기기 결과에 보여 줄 건너뜀 파일명 최대 개수
 CONFIRM_THUMBS = 24                      # 옮기기 확인창 썸네일 최대 장수
+
+# F14: 이어 붙임(폴더 이름 변경 등)에서 확정 인물을 내린 제안의 faces.source — match_faces 가 지우지 않는다
+FACE_SOURCE_CARRIED = "carried"
