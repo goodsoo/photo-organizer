@@ -154,3 +154,16 @@ FACE_DET_SIZE = 640
 FACE_CROP_EDGE = 160                    # /face/<id> 크롭 긴 변
 FACE_CROP_PAD = 0.25                    # 크롭 여백(박스 크기 대비)
 FACE_SUGGEST_PAGE_MAX = 500             # people_summary 제안 목록 상한
+
+# ---------------------------------------------------------------- T8: Claude 판단 (judge-export / judge-import)
+JUDGE_DARK_BORDER_BRIGHT = (25.0, 40.0)  # 어두움 "경계": 평균 밝기 범위 (이유가 안 붙은 근접 사진)
+JUDGE_DARK_BORDER_CLIP_MIN = 0.3         # … 그리고 암부 클립 >
+JUDGE_DARK_REASON_SCORE_MAX = 0.5        # 어두움 이유가 붙었어도 점수가 이 미만이면 경계로 본다
+JUDGE_SHEET_COLS = 4
+JUDGE_SHEET_ROWS = 4
+JUDGE_CELL_EDGE = 480                    # 칸 안 이미지 긴 변
+JUDGE_CELL_PAD = 8
+JUDGE_SCORE_JUNK = 0.9                   # junk 판정 -> reasons 'claude' 점수
+JUDGE_VERDICTS = ("keep", "junk", "unsure")
+JUDGE_REASONS = ("screenshot", "document", "receipt", "meme", "accidental", "blurry", "dark", "duplicate", "other")
+JUDGE_NOTE_MAX = 200
