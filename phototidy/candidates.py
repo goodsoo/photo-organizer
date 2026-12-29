@@ -121,8 +121,8 @@ def has_named_face(db, item_id: int) -> bool:
 
 def is_sure(db, item_id: int, reason: str, score: float | None, detail: dict) -> bool:
     row = db.conn().execute("SELECT rating FROM items WHERE id=?", (item_id,)).fetchone()
-    if db.conn().execute("SELECT 1 FROM companions WHERE item_id=? AND role IN ('raw','edit') LIMIT 1",
-                         (item_id,)).fetchone():                  # F10: RAW·편집본 딸린 사본은 일괄 아님
+    if db.conn().execute("SELECT 1 FROM companions WHERE item_id=? AND role IN ('raw','edit','live') LIMIT 1",
+                         (item_id,)).fetchone():                  # F10·F12: RAW·편집본·라이브 딸린 사본은 일괄 아님
         return False
     return sure_from(reason, score, detail, rating=row["rating"] if row else None,
                      named_face=(reason in ("dup", "screenshot") and has_named_face(db, item_id)))
@@ -242,11 +242,11 @@ def rebuild_groups_and_reasons(db, scope=None, root=None,
                 continue
             ci = info_of(i)
             d = {"rep": rep, "n": len(ids)}
-            # F10: 인물·GPS·키워드 + RAW·편집본 동반 — 이 사본에만 있으면 표시(일괄·제안대로에서 빠진다)
+            # F10·F12: 인물·GPS·키워드 + RAW·편집본·라이브 동반 — 이 사본에만 있으면 표시(일괄·제안대로에서 빠진다)
             mine = {"named": ci["named"], "gps": ci["gps"], "keywords": ci["keywords"],
-                    "raw": bool(byid[i]["has_raw"]), "edit": bool(byid[i]["has_edit"])}
+                    "raw": bool(byid[i]["has_raw"]), "edit": bool(byid[i]["has_edit"]), "live": bool(byid[i]["live"])}
             keep = {"named": rinfo["named"], "gps": rinfo["gps"], "keywords": rinfo["keywords"],
-                    "raw": bool(byid[rep]["has_raw"]), "edit": bool(byid[rep]["has_edit"])}
+                    "raw": bool(byid[rep]["has_raw"]), "edit": bool(byid[rep]["has_edit"]), "live": bool(byid[rep]["live"])}
             only = [k for k in mine if mine[k] and not keep[k]]
             if only:
                 d["info_only_here"] = 1
@@ -376,7 +376,7 @@ _SURE_SQL = """(CASE
                ELSE 0 END) THEN 0
           WHEN r.reason IN ('dup','screenshot') AND EXISTS (SELECT 1 FROM faces f WHERE f.item_id=i.id
                AND f.person_id IS NOT NULL AND f.state!='rejected') THEN 0
-          WHEN EXISTS (SELECT 1 FROM companions c WHERE c.item_id=i.id AND c.role IN ('raw','edit')) THEN 0
+          WHEN EXISTS (SELECT 1 FROM companions c WHERE c.item_id=i.id AND c.role IN ('raw','edit','live')) THEN 0
           ELSE 1 END)
   ELSE 0 END)""" % {"prot": config.PROTECT_RATING, "shot": config.SCREENSHOT_SURE}
 

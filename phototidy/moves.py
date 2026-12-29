@@ -449,7 +449,7 @@ def basket_summary(db: TidyDB, root, scope=None) -> dict:
     out = {"count": 0, "bytes": 0, "companions": 0, "named_faces": 0, "protected_skipped": 0,
            "gone_skipped": 0, "edited_count": 0, "raw_count": 0, "info_only_here_count": 0}
     facts: dict[int, _XmpFacts] = {}
-    extras: dict[int, set] = {}                         # F10: 이 항목에 딸린 RAW·편집본 역할
+    extras: dict[int, set] = {}                         # F10·F12: 이 항목에 딸린 RAW·편집본·라이브 역할
     for r in rows:
         if r["gone"]:
             gone += 1
@@ -472,7 +472,7 @@ def basket_summary(db: TidyDB, root, scope=None) -> dict:
             out["edited_count"] += 1
         if any(f["role"] == "raw" for f in files):
             out["raw_count"] += 1
-        extras[r["id"]] = {f["role"] for f in files if f["role"] in ("raw", "edit")}
+        extras[r["id"]] = {f["role"] for f in files if f["role"] in ("raw", "edit", "live")}
         if fx.has_persons or r["id"] in named_db:
             out["named_faces"] += 1
 
@@ -496,7 +496,7 @@ def basket_summary(db: TidyDB, root, scope=None) -> dict:
             else:
                 files = _bundle_files(db, root, row, live=False)
                 keeper_info[iid] = (_xmp_facts(root, files).has_info or any(f["role"] == "live" for f in files),
-                                    {f["role"] for f in files if f["role"] in ("raw", "edit")})
+                                    {f["role"] for f in files if f["role"] in ("raw", "edit", "live")})
         return keeper_info[iid]
 
     for iid in movable_ids:
@@ -511,7 +511,7 @@ def basket_summary(db: TidyDB, root, scope=None) -> dict:
                 continue
             ki = [info_of(k) for k in keepers]
             lost_info = facts[iid].has_info and not any(h for h, _ in ki)
-            lost_extra = bool(mine_extra - set().union(*(e for _, e in ki)))   # F10: RAW·편집본이 이 사본에만
+            lost_extra = bool(mine_extra - set().union(*(e for _, e in ki)))   # F10·F12: RAW·편집본·라이브가 이 사본에만
             if lost_info or lost_extra:
                 out["info_only_here_count"] += 1
                 break

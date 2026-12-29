@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import os
 import re
@@ -122,6 +123,8 @@ class WriteResult:
     conflicts: list[dict] = field(default_factory=list)
     backup_path: Path | None = None
     error: str | None = None
+    sha256: str | None = None      # F12: 쓴 뒤 사이드카 내용 — 되돌릴 때 달라졌으면 값을 빼지 않는다
+    mtime_ns: int | None = None    # F12: 쓴 뒤 mtime(기록용)
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -138,6 +141,7 @@ class UndoResult:
     removed: list[dict] = field(default_factory=list)
     trashed_to: Path | None = None
     error: str | None = None
+    sha256: str | None = None      # F12: removed_values 뒤 사이드카 내용
 
 
 # ---------------------------------------------------------------- 경로
@@ -631,8 +635,24 @@ def apply_write(plan: WritePlan, backup_dir: Path, root=None) -> WriteResult:
     except Exception as e:  # noqa: BLE001
         return WriteResult(ok=False, path=target, backup_path=backup, conflicts=fresh.conflicts,
                            error="%s: %s" % (type(e).__name__, e))
+    sha, mt = _stamp(target)
     return WriteResult(ok=True, path=target, created=not fresh.target_exists, added_values=added,
-                       conflicts=fresh.conflicts, backup_path=backup)
+                       conflicts=fresh.conflicts, backup_path=backup, sha256=sha, mtime_ns=mt)
+
+
+def file_sha256(path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _stamp(path: Path) -> tuple[str | None, int | None]:
+    try:
+        return file_sha256(path), os.stat(path).st_mtime_ns
+    except OSError:
+        return None, None
 
 
 # ---------------------------------------------------------------- 되돌리기
@@ -725,31 +745,56 @@ def _has_content(root: ET.Element) -> bool:
     return walk(root)
 
 
-def _trash_move(src: Path, trash_dir: Path) -> Path:
-    trash_dir.mkdir(parents=True, exist_ok=True)
-    dst = trash_dir / src.name
+def trash_dest(src, trash_dir, root=None) -> Path:
+    """되돌릴 때 옮길 자리(겹침 접미 전). root 아래면 `trash_dir/<루트 기준 상대경로>`(F12 — 다른 폴더의 같은 이름과
+    섞이지 않게), 아니면 `trash_dir/<파일명>`."""
+    src, trash_dir = Path(src), Path(trash_dir)
+    if root is not None:
+        try:
+            return trash_dir / Path(os.path.abspath(src)).relative_to(os.path.abspath(root))
+        except ValueError:
+            pass
+    return trash_dir / src.name
+
+
+def _trash_move(src: Path, trash_dir: Path, root=None) -> Path:
+    base = trash_dest(src, trash_dir, root)
+    base.parent.mkdir(parents=True, exist_ok=True)
+    dst = base
     n = 2
     while dst.exists():
-        dst = trash_dir / ("%s-%d%s" % (src.stem, n, src.suffix))
+        dst = base.parent / ("%s-%d%s" % (base.stem, n, base.suffix))
         n += 1
     shutil.move(str(src), str(dst))
     return dst
 
 
-def undo_write(result_record, trash_dir: Path) -> UndoResult:
+def undo_write(result_record, trash_dir: Path, root=None, check_unchanged: bool = False) -> UndoResult:
     """apply_write 가 돌려준 기록(WriteResult 또는 to_dict() → JSON 왕복한 dict)로 되돌린다.
 
     - 새로 만든 사이드카(created): 그 뒤 다른 묶음이 값을 더하지 않았으면(= 추가값을 빼면 내용이 안 남으면)
       파일째 `trash_dir` 로 **이동**(삭제 금지). 다른 값이 얹혔으면 파일은 두고 이 묶음 값만 제거.
     - 기존 사이드카: `added_values` 만 제거. 제거 후에도 원래 값 ⊆ 결과를 검증하고 원자적으로 교체.
+    - root 를 주면 휴지 자리가 `trash_dir/<루트 기준 상대경로>`(F12).
+    - check_unchanged=True(F12, 묶음 되돌리기): 기록의 sha256 과 지금 사이드카 내용이 다르면 값을 빼지 않고
+      실패(action="changed") — 그 사이 다른 앱이 고쳤을 수 있으니 캡틴 확인.
     """
     rec = result_record.to_dict() if isinstance(result_record, WriteResult) else dict(result_record)
+    base_root = root                                     # 아래에서 root 는 XML 루트로 쓰임
     path = Path(rec["path"]) if rec.get("path") else None
     added = list(rec.get("added_values") or [])
     if path is None or not path.exists():
         return UndoResult(ok=True, path=path, action="missing")
     if not added:
         return UndoResult(ok=True, path=path, action="noop")
+    if check_unchanged and rec.get("sha256"):
+        try:
+            now_sha = file_sha256(path)
+        except OSError as e:
+            return UndoResult(ok=False, path=path, action="failed", error="%s: %s" % (type(e).__name__, e))
+        if now_sha != rec["sha256"]:
+            return UndoResult(ok=False, path=path, action="changed",
+                              error="기록한 뒤 사이드카가 바뀜(다른 앱이 고쳤을 수 있음) — 값을 빼지 않음, 확인 필요")
     try:
         text = _read_text(path)
         root = _parse_text(text)
@@ -760,7 +805,7 @@ def undo_write(result_record, trash_dir: Path) -> UndoResult:
             return UndoResult(ok=True, path=path, action="noop")
         if rec.get("created") and not _has_content(root):
             return UndoResult(ok=True, path=path, action="moved_to_trash", removed=removed,
-                              trashed_to=_trash_move(path, Path(trash_dir)))
+                              trashed_to=_trash_move(path, Path(trash_dir), base_root))
         m_end = list(_RE_XP_END.finditer(text))
         mb = _RE_XP_BEGIN.search(text)
         new_text = _serialize(root, mb.group(0) if mb else None, m_end[-1].group(0) if m_end else None)
@@ -787,4 +832,4 @@ def undo_write(result_record, trash_dir: Path) -> UndoResult:
         _write_atomic(path, new_text, verify, mode)
     except Exception as e:  # noqa: BLE001
         return UndoResult(ok=False, path=path, action="failed", error="%s: %s" % (type(e).__name__, e))
-    return UndoResult(ok=True, path=path, action="removed_values", removed=removed)
+    return UndoResult(ok=True, path=path, action="removed_values", removed=removed, sha256=_stamp(path)[0])

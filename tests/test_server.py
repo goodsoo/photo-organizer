@@ -475,7 +475,7 @@ def test_xmp_preview_write_undo_via_api(people_srv):
     st, u = cl.post("/api/xmp/undo", {"batch": w["batch"]})
     assert st == 200 and u["undone"] == 8 and u["failed"] == []
     assert not (root / "2025" / "C_1.jpg.xmp").exists()
-    assert (root / "_organizer" / "xmp-backup" / w["batch"] / "undone" / "C_1.jpg.xmp").exists()
+    assert (root / "_organizer" / "xmp-backup" / w["batch"] / "undone" / "2025" / "C_1.jpg.xmp").exists()   # F12: 상대경로 유지
     assert (root / "2025" / "A_0.jpg.xmp").read_text("utf-8") == a0
     assert next(x for x in cl.get("/api/history")[1]["xmp"] if x["batch"] == w["batch"])["state"] == "undone"
     assert cl.get("/api/xmp/preview")[1]["photos"] == 8                    # 되돌리면 다시 기록 대상

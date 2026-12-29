@@ -292,7 +292,7 @@ def test_xmp_write_and_undo_roundtrip(fake_setup):
     assert u["undone"] == 8 and not u["failed"]
     assert not (root / "2025" / "C_1.jpg.xmp").exists()
     trash = root / "_organizer" / "xmp-backup" / w["batch"] / "undone"
-    assert (trash / "C_1.jpg.xmp").exists()                   # 삭제가 아니라 이동
+    assert (trash / "2025" / "C_1.jpg.xmp").exists()          # 삭제가 아니라 이동(루트 기준 상대경로, F12)
     assert faces.xmp_preview(db)["photos"] == 8               # 되돌리면 다시 기록 대상
 
 

@@ -20,7 +20,6 @@ from typing import Callable
 
 from . import candidates, config
 from .common import cancelled
-from .meta import content_id_map
 from .scan import Scope, scan_into_db
 
 
@@ -189,7 +188,7 @@ class JobRunner:
 
             def sprog(d, t):
                 self._set(done=d, total=t)
-            summ = scan_into_db(self.db, self.root, scope, content_ids=content_id_map(self.db),
+            summ = scan_into_db(self.db, self.root, scope,     # content_ids = DB(동반 상속 포함, F12)
                                 progress=sprog, cancel=cancel.is_set)
             for w in summ.warnings[:20]:
                 self._warn(w)

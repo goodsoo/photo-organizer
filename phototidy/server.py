@@ -389,7 +389,7 @@ class App:
     def _no_bulk(self, iid: int, detail: dict) -> bool:
         if detail.get("info") or detail.get("named") or detail.get("info_only_here"):
             return True
-        if self.db.conn().execute("SELECT 1 FROM companions WHERE item_id=? AND role IN ('raw','edit') LIMIT 1",
+        if self.db.conn().execute("SELECT 1 FROM companions WHERE item_id=? AND role IN ('raw','edit','live') LIMIT 1",
                                   (iid,)).fetchone():               # F10: _bulk_blocked 과 같은 규칙
             return True
         return candidates.has_named_face(self.db, iid)
@@ -494,8 +494,8 @@ class App:
         if r["has_xmp"]:
             if candidates.xmp_info(self.db, self.root, r["id"])["any"]:
                 return True
-        # F10: RAW·편집본이 딸린 사본은 일괄·제안대로에서 뺀다(하나씩 고르게)
-        if c.execute("SELECT 1 FROM companions WHERE item_id=? AND role IN ('raw','edit') LIMIT 1",
+        # F10·F12: RAW·편집본·라이브가 딸린 사본은 일괄·제안대로에서 뺀다(하나씩 고르게)
+        if c.execute("SELECT 1 FROM companions WHERE item_id=? AND role IN ('raw','edit','live') LIMIT 1",
                      (r["id"],)).fetchone():
             return True
         return candidates.has_named_face(self.db, r["id"])
@@ -919,7 +919,7 @@ def detail_text(reason: str, d: dict) -> str:
         if d.get("info_only_here"):
             only = d.get("only") if isinstance(d.get("only"), list) else None
             if only:
-                lab = {"named": "인물", "gps": "위치", "keywords": "키워드", "raw": "RAW", "edit": "편집본"}
+                lab = {"named": "인물", "gps": "위치", "keywords": "키워드", "raw": "RAW", "edit": "편집본", "live": "라이브 영상"}
                 s += " · 이 사본에만 " + "·".join(lab.get(k, str(k)) for k in only)
             else:
                 s += " · 이 사본에만 인물/위치 정보"

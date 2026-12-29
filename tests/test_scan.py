@@ -138,8 +138,15 @@ def test_content_id_pairing_overrides_stem():
 
 def test_content_id_one_sided_blocks_stem_rule():
     files = [_fe("A.JPG"), _fe("A.MOV")]
-    groups, _ = build_groups(files, {"f/A.JPG": "X"})
+    groups, _ = build_groups(files, {"f/A.JPG": "X", "f/A.MOV": ""})   # MOV 는 메타를 읽었는데 ID 없음
     assert len(groups) == 2
+
+
+def test_content_id_one_sided_other_unread_keeps_stem_rule():
+    """F12: 상대가 아직 메타를 안 읽어 맵에 없으면(ID 모름) stem 규칙으로 짝."""
+    files = [_fe("A.JPG"), _fe("A.MOV")]
+    groups, _ = build_groups(files, {"f/A.JPG": "X"})
+    assert len(groups) == 1 and [r for _, r in groups[0].companions] == ["live"]
 
 
 def test_two_photos_same_stem_no_stem_live_pair():

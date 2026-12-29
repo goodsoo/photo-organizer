@@ -757,6 +757,10 @@ def xmp_write_batch(db, root, scope=None) -> dict:
     for iid, rows in tg.items():
         it = c.execute("SELECT rel, orientation, w, h FROM items WHERE id=?", (iid,)).fetchone()
         photo = Path(root) / it["rel"]
+        if not photo.is_file():                          # F12: 사진이 없으면 쓰지 않음(고아 xmp 방지)
+            res["errors"].append({"item_id": iid, "rel": it["rel"], "missing_photo": True,
+                                  "error": "사진 파일이 없음(옮겨졌거나 지워짐) — 건너뜀"})
+            continue
         names, regions = [], []
         for r in rows:
             if r["name"] not in names:
@@ -769,6 +773,7 @@ def xmp_write_batch(db, root, scope=None) -> dict:
         if plan.error:
             res["errors"].append({"item_id": iid, "rel": it["rel"], "error": plan.error})
             continue
+        pre_sha = xmp._stamp(plan.target)[0] if plan.target_exists else None
         wr = xmp.apply_write(plan, bdir, root=root)      # 백업 = xmp-backup/<batch>/<rel> (P4)
         for cf in wr.conflicts:
             res["conflicts"].append(dict(cf, item_id=iid, rel=it["rel"]))
@@ -783,6 +788,7 @@ def xmp_write_batch(db, root, scope=None) -> dict:
                            1 if wr.created else 0))
                 res["written"] += 1
                 res["created"] += 1 if wr.created else 0
+                _rechain(c, str(wr.path), pre_sha, wr.sha256)
             for r in rows:
                 if r["name"] not in conflicted:
                     c.execute("UPDATE face_meta SET written_batch=? WHERE face_id=?", (batch, r["id"]))
@@ -790,6 +796,23 @@ def xmp_write_batch(db, root, scope=None) -> dict:
     with db.transaction():
         c.execute("UPDATE xmp_batches SET state='done' WHERE batch=?", (batch,))
     return res
+
+
+def _rechain(c, path: str, old_sha: str | None, new_sha: str | None, skip_id: int | None = None) -> None:
+    """F12: 우리 앱이 같은 사이드카를 다시 쓰거나 되돌렸을 때, 그 직전 내용(old_sha)을 기대하던 다른 묶음 기록의
+    기대값을 새 내용으로 옮긴다. 그 사이 다른 앱이 고쳤으면 old_sha 와 안 맞아 그대로 → 되돌리기에서 '바뀜' 으로 잡힌다."""
+    if not old_sha or not new_sha or old_sha == new_sha:
+        return
+    for r in c.execute("SELECT id, added FROM xmp_writes WHERE path=?", (path,)).fetchall():
+        if r["id"] == skip_id:
+            continue
+        try:
+            rec = json.loads(r["added"])
+        except ValueError:
+            continue
+        if not rec.get("undone") and rec.get("sha256") == old_sha:
+            rec["sha256"] = new_sha
+            c.execute("UPDATE xmp_writes SET added=? WHERE id=?", (json.dumps(rec, ensure_ascii=False), r["id"]))
 
 
 def xmp_undo_batch(db, root, batch: str) -> dict:
@@ -811,19 +834,27 @@ def xmp_undo_batch(db, root, batch: str) -> dict:
         if rec.get("undone"):                            # F11: 앞선 시도에서 이미 되돌림 — 건너뜀(재시도 멱등)
             out["already"] += 1
             continue
-        u = xmp.undo_write(rec, trash)
-        if u.ok and u.action == "missing" and rec.get("created") and rec.get("path") \
-                and (trash / Path(rec["path"]).name).exists():
-            u = xmp.UndoResult(ok=True, path=u.path, action="moved_to_trash",   # F11: 표시 전 기록(옛 묶음) — undone/ 에 이미 있음
-                               trashed_to=trash / Path(rec["path"]).name)
-        if u.ok and u.action == "missing":               # F10: 사이드카가 없음 — 사진이 옮겨졌을 수 있다, 되돌린 게 아님
+        u = xmp.undo_write(rec, trash, root=root, check_unchanged=True)
+        if u.ok and u.action == "missing" and rec.get("created") and rec.get("path"):
+            # F11·F12: 앞선 시도가 옮기고 표시 전에 멈춤 — 그 기록의 **정확한** 휴지 자리(루트 기준 상대경로)에
+            # 있고 내용도 쓴 그대로일 때만 성공으로 본다(다른 폴더의 같은 이름 파일과 섞지 않음).
+            exact = Path(rec["trashed_to"]) if rec.get("trashed_to") else xmp.trash_dest(rec["path"], trash, root)
+            if exact.is_file() and (not rec.get("sha256") or xmp._stamp(exact)[0] == rec["sha256"]):
+                u = xmp.UndoResult(ok=True, path=u.path, action="moved_to_trash", trashed_to=exact)
+        if u.action == "changed":
+            out["failed"].append({"item_id": r["item_id"], "path": r["path"], "changed": True, "error": u.error})
+        elif u.ok and u.action == "missing":               # F10: 사이드카가 없음 — 사진이 옮겨졌을 수 있다, 되돌린 게 아님
             out["failed"].append({"item_id": r["item_id"], "path": r["path"], "missing": True,
                                   "error": "사이드카를 찾지 못함(사진이 옮겨졌을 수 있음)"})
         elif u.ok:
             out["undone"] += 1
             rec["undone"] = True                         # F11: 행마다 완료 표시 — 다음 시도에서 실패로 잡히지 않게
+            if u.trashed_to is not None:
+                rec["trashed_to"] = str(u.trashed_to)    # F12: 옮긴 정확한 자리
             with db.transaction():
                 c.execute("UPDATE xmp_writes SET added=? WHERE id=?", (json.dumps(rec, ensure_ascii=False), r["id"]))
+                if u.action == "removed_values":
+                    _rechain(c, r["path"], rec.get("sha256"), u.sha256, skip_id=r["id"])
         else:
             out["failed"].append({"item_id": r["item_id"], "path": r["path"], "error": u.error})
     with db.transaction():

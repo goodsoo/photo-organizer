@@ -60,7 +60,7 @@ def test_undo_retry_skips_done_rows_only_missing_fails(db, root):
 def test_undo_retry_legacy_row_already_in_undone_dir_is_success(db, root):
     wa, wb = _setup(db, root)
     # 표시 기능 전 시도: b 의 새 사이드카는 이미 undone/ 으로 옮겨졌지만 행엔 표시가 없다
-    assert xmp.undo_write(wb.to_dict(), faces.backup_dir(root, "xb") / "undone").action == "moved_to_trash"
+    assert xmp.undo_write(wb.to_dict(), faces.backup_dir(root, "xb") / "undone", root=root).action == "moved_to_trash"
     u = faces.xmp_undo_batch(db, root, "xb")
     assert u["undone"] == 2
     assert [f["path"] for f in u["failed"]] == [str(root / "2025/gone.jpg.xmp")]

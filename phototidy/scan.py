@@ -281,7 +281,8 @@ def build_groups(entries: list[FileEntry],
     """한 폴더의 파일들을 대표 항목 + 동반 파일로 묶는다. 반환 (그룹들, 짝 없는 xmp/aae rel 들).
 
     content_ids: {rel_nfc: ContentIdentifier} — T2(meta)가 채운다. 둘 다 ID 가 있으면 ID 로만 짝짓고,
-    없으면 같은 stem · 다른 짝 없음 · ` (1)` 접미 아님 일 때만 짝(§5.4).
+    없으면 같은 stem · 다른 짝 없음 · ` (1)` 접미 아님 일 때만 짝(§5.4). 값이 "" 이면 "메타를 읽었지만 ID 없음"
+    — 한쪽만 ID 일 때 상대가 "" 면 짝 안 함, 상대가 맵에 아예 없으면(메타 미추출) stem 규칙(F12).
     """
     cids = content_ids or {}
     photos, videos, raws, xmps, aaes = [], [], [], [], []
@@ -392,8 +393,13 @@ def build_groups(entries: list[FileEntry],
         p = ps[0]
         if _DUP_RE.match(split_ext(v.name)[0]) or _DUP_RE.match(split_ext(p.name)[0]):
             continue
-        if cid(v) or cid(p):                               # 한쪽이라도 ID 가 있으면 ID 로만
-            if not (cid(v) and cid(p) and cid(v) == cid(p)):
+        cv, cp = cid(v), cid(p)
+        if cv and cp:                                      # 둘 다 ID — 같아야 짝
+            if cv != cp:
+                continue
+        elif cv or cp:                                     # 한쪽만 ID — 상대가 메타를 읽고도 ID 가 없으면 ID 로만,
+            other = p if cv else v                         # 아직 메타를 안 읽었으면(맵에 없음) stem 규칙(F12)
+            if other.rel_nfc in cids:
                 continue
         g = photo_group.get(id(p))
         if g is None:
@@ -455,13 +461,18 @@ def scan_tree(root: str, scope: Scope | list[str] | None = None,
 
 def _db_content_ids(c) -> dict[str, str]:
     """DB 에 저장된 ContentIdentifier -> {rel_nfc: id}. 라이브 동반 MOV 는 대표 항목의 ID 를 물려받는다
-    (동반 파일은 자기 ID 칸이 없어서, 안 그러면 한쪽만 ID 가 있는 것으로 보여 짝이 풀린다)."""
+    (동반 파일은 자기 ID 칸이 없어서, 안 그러면 한쪽만 ID 가 있는 것으로 보여 짝이 풀린다).
+    메타를 읽었는데 ID 가 없는 항목은 "" (build_groups 가 '메타 미추출' 과 구분, F12)."""
     out = {r["rel_nfc"]: r["content_id"] for r in c.execute(
         "SELECT rel_nfc, content_id FROM items WHERE content_id IS NOT NULL AND content_id != ''")}
     for r in c.execute(
             "SELECT k.rel_nfc, i.content_id FROM companions k JOIN items i ON i.id=k.item_id "
             "WHERE k.role='live' AND i.content_id IS NOT NULL AND i.content_id != ''"):
         out.setdefault(r["rel_nfc"], r["content_id"])
+    for r in c.execute(
+            "SELECT i.rel_nfc FROM items i JOIN steps s ON s.item_id=i.id AND s.step=? "
+            "WHERE i.content_id IS NULL OR i.content_id = ''", (config.STEP_META,)):
+        out.setdefault(r["rel_nfc"], "")
     return out
 
 
@@ -662,6 +673,8 @@ def scan_into_db(db: TidyDB, root: str, scope: Scope | list[str] | None = None,
                     summary.warnings.append(
                         "따로 결정해 둔 파일(%s)이 %s 의 동반 파일로 묶여, '버림'을 미결정으로 되돌림 — 다시 확인하세요"
                         % (", ".join(a["rel"] for a in decided), g.rep.rel))
+                # F12: 흡수된 옛 항목의 결정은 한 번만 반영 — 지워 두어 다음 스캔에서 대표 결정을 다시 바꾸지 않게
+                c.executemany("DELETE FROM decisions WHERE item_id=?", [(a["id"],) for a in decided])
             c.execute("DELETE FROM companions WHERE item_id=?", (iid,))
             for e, role in g.companions:
                 c.execute("INSERT OR REPLACE INTO companions(item_id, rel, rel_nfc, role, size, mtime) "

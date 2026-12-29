@@ -229,6 +229,8 @@ def run_meta(db, root, item_ids: Iterable[int] | None = None,
 
 
 def content_id_map(db) -> dict[str, str]:
-    """{rel_nfc: ContentIdentifier} — scan.scan_tree/scan_into_db(content_ids=...) 에 넘겨 라이브 짝을 다시 맺는다."""
-    return {r["rel_nfc"]: r["content_id"] for r in db.conn().execute(
-        "SELECT rel_nfc, content_id FROM items WHERE content_id IS NOT NULL AND gone=0")}
+    """{rel_nfc: ContentIdentifier} — scan.scan_tree/scan_into_db(content_ids=...) 에 넘겨 라이브 짝을 다시 맺는다.
+    F12: scan._db_content_ids 와 같은 규칙(라이브 동반 MOV 는 대표의 ID 를 물려받음, 메타 읽고 ID 없음 = "").
+    따로 두면 동반 MOV 가 ID 없이 보여 두 번째 분석부터 라이브 짝이 풀렸다."""
+    from .scan import _db_content_ids
+    return _db_content_ids(db.conn())
