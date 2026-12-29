@@ -251,19 +251,24 @@ def edit_base_stem(stem_name: str, known) -> str | None:
     ` (tidy-N)` 접미는 떼고 패턴을 본다. 원본 후보는 같은 접미를 단 이름 → 접미 없는 이름 순
     (묶음은 통째로 접미사가 붙으므로 보통 둘 다 같은 접미).
     """
+    return _edit_base_info(stem_name, known)[0]
+
+
+def _edit_base_info(stem_name: str, known) -> tuple[str | None, bool]:
+    """(원본 ckey | None, 편집본에만 ` (tidy-N)` 접미가 있어 접미 없는 원본으로 짝지었는지)."""
     core, suf = stem_name, ""
     t = _TIDY_RE.match(stem_name)
     if t:
         core, suf = t.group("core"), t.group("suf")
     m = _EDIT_RE.match(core)
     if not m:
-        return None
+        return None, False
     base = m.group("base") if m.group("base") is not None else m.group("head") + m.group("pre") + m.group("num")
     for cand in ((base + suf, base) if suf else (base,)):
         k = ckey(cand)
         if k in known and k != ckey(stem_name):
-            return k
-    return None
+            return k, bool(suf) and cand == base
+    return None, False
 
 
 def _photo_rank(e: FileEntry) -> tuple[int, str]:
@@ -327,12 +332,16 @@ def build_groups(entries: list[FileEntry],
     for s, rep in rep_of_stem.items():
         if id(rep) in photo_group:
             stem_owner[s] = photo_group[id(rep)]
-    for p in sorted(photos, key=lambda e: e.name):
+    # F11: 편집본에만 ` (tidy-N)` 접미가 붙은 것은 나중에 — 원본에 이미 다른 편집본이 딸려 있으면 짝짓지 않음(독립)
+    suffix_only = lambda p: _edit_base_info(split_ext(p.name)[0], rep_of_stem)[1]   # noqa: E731
+    for p in sorted(photos, key=lambda e: (suffix_only(e), e.name)):
         base = edit_base(p)
         if base is None:
             continue
         g = stem_owner.get(base)
-        if g is None:                                      # 방어: 짝이 편집본이면(이론상 없음) 단독
+        if g is not None and suffix_only(p) and any(r == "edit" for _, r in g.companions):
+            g = None
+        if g is None:                                      # 방어: 짝이 편집본이면(이론상 없음) 단독 · F11 위
             g = Group(p, "photo")
             groups.append(g)
             photo_group[id(p)] = g
@@ -639,6 +648,20 @@ def scan_into_db(db: TidyDB, root: str, scope: Scope | list[str] | None = None,
             iid = item_of_group.get(id(g))
             if iid is None:
                 continue
+            # F11: 예전엔 독립 항목이던 파일(편집본 등)이 이제 동반으로 흡수됨 — 그 항목에 결정이 있었으면
+            # 대표의 '버림'을 미결정으로 되돌린다(편집본 '남김' 의도가 조용히 사라져 함께 옮겨지는 것 방지).
+            absorbed = [rows[e.rel_nfc] for e, _ in g.companions
+                        if e.rel_nfc in rows and rows[e.rel_nfc]["id"] != iid]
+            decided = [a for a in absorbed if (c.execute(
+                "SELECT state FROM decisions WHERE item_id=?", (a["id"],)).fetchone() or ["undecided"])[0]
+                != "undecided"]
+            if decided:
+                d = c.execute("SELECT state FROM decisions WHERE item_id=?", (iid,)).fetchone()
+                if d and d[0] == "drop":
+                    c.execute("UPDATE decisions SET state='undecided', at=? WHERE item_id=?", (now, iid))
+                    summary.warnings.append(
+                        "따로 결정해 둔 파일(%s)이 %s 의 동반 파일로 묶여, '버림'을 미결정으로 되돌림 — 다시 확인하세요"
+                        % (", ".join(a["rel"] for a in decided), g.rep.rel))
             c.execute("DELETE FROM companions WHERE item_id=?", (iid,))
             for e, role in g.companions:
                 c.execute("INSERT OR REPLACE INTO companions(item_id, rel, rel_nfc, role, size, mtime) "

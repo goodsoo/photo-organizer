@@ -804,14 +804,26 @@ def xmp_undo_batch(db, root, batch: str) -> dict:
     out = {"batch": batch, "undone": 0, "failed": []}
     if row["state"] == "undone":                         # 이미 되돌린 묶음 — 아무것도 안 함(F4)
         return dict(out, noop=True)
+    out["already"] = 0
     for r in c.execute("SELECT id, item_id, path, added FROM xmp_writes WHERE batch=? ORDER BY id DESC",
                        (batch,)).fetchall():
-        u = xmp.undo_write(json.loads(r["added"]), trash)
+        rec = json.loads(r["added"])
+        if rec.get("undone"):                            # F11: 앞선 시도에서 이미 되돌림 — 건너뜀(재시도 멱등)
+            out["already"] += 1
+            continue
+        u = xmp.undo_write(rec, trash)
+        if u.ok and u.action == "missing" and rec.get("created") and rec.get("path") \
+                and (trash / Path(rec["path"]).name).exists():
+            u = xmp.UndoResult(ok=True, path=u.path, action="moved_to_trash",   # F11: 표시 전 기록(옛 묶음) — undone/ 에 이미 있음
+                               trashed_to=trash / Path(rec["path"]).name)
         if u.ok and u.action == "missing":               # F10: 사이드카가 없음 — 사진이 옮겨졌을 수 있다, 되돌린 게 아님
             out["failed"].append({"item_id": r["item_id"], "path": r["path"], "missing": True,
                                   "error": "사이드카를 찾지 못함(사진이 옮겨졌을 수 있음)"})
         elif u.ok:
             out["undone"] += 1
+            rec["undone"] = True                         # F11: 행마다 완료 표시 — 다음 시도에서 실패로 잡히지 않게
+            with db.transaction():
+                c.execute("UPDATE xmp_writes SET added=? WHERE id=?", (json.dumps(rec, ensure_ascii=False), r["id"]))
         else:
             out["failed"].append({"item_id": r["item_id"], "path": r["path"], "error": u.error})
     with db.transaction():

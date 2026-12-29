@@ -35,6 +35,7 @@ cd "/Users/angel/Library/Mobile Documents/com~apple~CloudDocs/projects/photo-org
 - osxphotos 로 다시 export 하면 사이드카(xmp)가 덮어써져 앱이 쓴 이름이 사라질 수 있다.
 - xmp 에 이름을 기록한 뒤 얼굴 지정을 거절해도 xmp 이름은 남는다(기록 탭에서 되돌리기).
 - 별점 1~4 사진은 일괄 버림에서 빠진다(안전 쪽 선택).
+- 완전중복은 정보(인물·위치·RAW·편집본)가 많은 사본을 남겨요. 그래서 이벤트 폴더 쪽 사본이 버림 후보가 될 수도 있어요.
 
 ## 얼굴 모델 (선택)
 
