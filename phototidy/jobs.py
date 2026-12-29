@@ -151,6 +151,9 @@ class JobRunner:
             self._analyze(steps)
             self._finish()
         except Exception as e:                           # noqa: BLE001
+            if not os.path.isdir(self.root):            # 하드가 빠짐(T10a): 원문 예외 대신 안내
+                self._finish("하드가 분리되어 분석을 멈췄습니다. 다시 연결한 뒤 '이어 하기'를 누르면 이어집니다.")
+                return
             traceback.print_exc()
             self._finish(f"{type(e).__name__}: {e}")
         finally:
@@ -236,6 +239,8 @@ class JobRunner:
             elif st == "quality":
                 run_quality(self.db, self.root, ids, prog, cancel, config.DECODE_WORKERS, True)
         except FileNotFoundError:
+            if not os.path.isdir(self.root):            # 하드가 빠진 것 — 사진이 사라진 게 아니다(gone 표시 금지)
+                raise
             self._mark_missing(ids)
 
     def _mark_missing(self, ids: list[int]) -> None:

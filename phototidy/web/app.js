@@ -153,6 +153,12 @@ function renderBand() {
     text.innerHTML = '<b>앱 서버가 꺼졌습니다.</b> 하드사진정리.command 를 다시 열면 이어서 분석합니다.';
     return;
   }
+  if (S?.offline) {
+    band.hidden = false;
+    band.classList.add('problem');
+    text.innerHTML = `<b>하드가 빠졌습니다.</b> ${esc(S.offline)}`;
+    return;
+  }
   const j = S?.job;
   if (!j || !j.step || (!j.running && !j.error && j.done >= j.total)) { band.hidden = true; return; }
   band.hidden = false;
@@ -599,8 +605,9 @@ $('moveBtn').addEventListener('click', async () => {
   if (b.all_members_dropped_groups) rows.push(['묶음 전원 버림', `${n(b.all_members_dropped_groups)}묶음 — 남는 사진이 없어 이 묶음은 옮기지 않습니다`]);
   if (b.protected_skipped) rows.push(['보호돼 빠진 사진', `${n(b.protected_skipped)}장 (★5·xmp 읽기 실패)`]);
   $('confirmRows').innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
-  $('confirmOk').textContent = `${n(b.count)}장 옮기기`;
-  $('confirmOk').disabled = false;
+  const willMove = Math.max(0, b.count - (b.group_blocked || 0));   // 묶음 전원 버림은 moves 가 거부
+  $('confirmOk').textContent = willMove ? `${n(willMove)}장 옮기기` : '옮길 사진 없음';
+  $('confirmOk').disabled = !willMove;
   $('confirmErr').hidden = true;
   $('confirm').dataset.token = b.confirm_token;
   $('confirm').showModal();
@@ -616,9 +623,9 @@ $('confirmOk').addEventListener('click', async () => {
     const done = $('basketDone');
     done.hidden = false;
     done.innerHTML = `<b class="tnum">${n(r.moved)}장 옮김</b>${r.skipped?.length ? `<span class="tnum">건너뜀 ${n(r.skipped.length)}</span>` : ''}
-      <button type="button" class="link" id="undoLast">되돌리기</button>
+      ${r.moved ? '<button type="button" class="link" id="undoLast">되돌리기</button>' : ''}
       <span class="muted">공간은 <code>_삭제예정/</code> 을 직접 비워야 생깁니다</span>`;
-    $('undoLast').addEventListener('click', () => undoMove(r.batch, true));
+    if (r.moved) $('undoLast').addEventListener('click', () => undoMove(r.batch, true));
     await renderCleanup();
     done.hidden = false;
   } catch (e) {

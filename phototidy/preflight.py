@@ -80,7 +80,8 @@ def check_root(path: str, home: str | None = None) -> RootCheck:
     except OSError:
         return RootCheck("reject", "경로를 확인할 수 없음", path)
     if not os.path.isdir(real):
-        return RootCheck("reject", "폴더가 아님", real)
+        return RootCheck("reject", "폴더가 아님" if os.path.exists(real)
+                         else "폴더가 없습니다 — 하드가 연결되어 있는지 확인하세요", real)
     home = os.path.realpath(home or os.path.expanduser("~"))
     parts = [unicodedata.normalize("NFC", p) for p in Path(real).parts]
     if real == home:

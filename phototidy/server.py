@@ -18,6 +18,7 @@ import io
 import json
 import os
 import secrets
+import sqlite3
 import threading
 import time
 import traceback
@@ -40,6 +41,8 @@ PHOTO_EDGE = 2048
 COUNTS_TTL = 2.0
 UI_STATE = {"undecided": "none", "drop": "drop", "keep": "keep"}
 DB_STATE = {"none": "undecided", "drop": "drop", "keep": "keep"}
+OFFLINE_MSG = ("하드가 연결되어 있지 않습니다 ({root}). 하드를 다시 연결하면 그대로 이어집니다 — "
+               "앱을 끄지 않아도 됩니다.")
 
 
 class ApiError(Exception):
@@ -96,6 +99,8 @@ class App:
             force_lock = confirm
         if not isinstance(path, str) or not path.startswith("/"):
             raise ApiError(400, "bad_path", "절대경로가 필요합니다")
+        if not os.path.isdir(path):
+            raise ApiError(404, "not_found", "폴더가 없습니다 — 하드가 연결되어 있는지 확인하세요")
         with self.mutex:
             if self.job and self.job.running():
                 raise ApiError(409, "job_running", "분석 중에는 루트를 바꿀 수 없습니다 — 먼저 멈추세요")
@@ -173,9 +178,20 @@ class App:
     def _invalidate(self) -> None:
         self._counts = (0.0, None)
 
+    def offline_reason(self) -> str | None:
+        """루트를 고정한 뒤 하드가 빠졌으면(루트 폴더나 DB 파일이 없음) 안내 문구, 아니면 None."""
+        if self.root is None or self.db is None:
+            return None
+        if os.path.isdir(self.root) and os.path.isfile(self.db.path):
+            return None
+        return OFFLINE_MSG.format(root=self.root)
+
     def need_db(self):
         if self.db is None:
             raise ApiError(409, "no_root", "먼저 정리할 폴더(루트)를 고르세요")
+        off = self.offline_reason()
+        if off:
+            raise ApiError(503, "root_offline", off)
         return self.db
 
     def scope_obj(self) -> Scope:
@@ -188,7 +204,7 @@ class App:
             return val
         out = {"items": 0, "candidates": 0, "decided_drop": 0, "faces": 0, "persons": 0}
         db = self.db
-        if db is not None:
+        if db is not None and self.offline_reason() is None:
             sc = self.scope_obj()
             c = db.conn()
             moved = {r[0] for r in c.execute("SELECT DISTINCT item_id FROM moves WHERE state IN ('intent','done')")}
@@ -215,7 +231,7 @@ class App:
         job = self.job.snapshot() if self.job else {"step": None, "done": 0, "total": 0, "running": False,
                                                     "error": None, "folder": None}
         return {"root": self.root, "scope": list(self.scope), "preflight": self.preflight, "job": job,
-                "counts": self.counts(), "model_ready": self.model_ready(),
+                "offline": self.offline_reason(), "counts": self.counts(), "model_ready": self.model_ready(),
                 "features": {"moves": load_moves() is not None, "faces": load_faces() is not None}}
 
     # ------------------------------------------------------------ 폴더 목록
@@ -239,6 +255,7 @@ class App:
             parent = None if norm == vol else os.path.dirname(norm)
             return {"path": norm, "parent": parent, "dirs": out}
         # 루트 고정 뒤: 루트 기준 상대만
+        self.need_db()
         if path.startswith("/"):
             raise ApiError(400, "relative_only", "루트를 고른 뒤에는 루트 기준 상대경로만 볼 수 있습니다")
         rel = _safe_rel(path)
@@ -412,7 +429,10 @@ class App:
         db = self.need_db()
         with self.mutex:
             b = mv.basket_summary(db, self.root, self.scope)
-        b["all_members_dropped_groups"] = all_dropped_groups(db)
+        ng, blocked = all_dropped(db)
+        b["all_members_dropped_groups"] = ng
+        # 묶음 가드(moves)가 거부할 장수 — 확인창 버튼 장수를 실제로 옮길 장수에 맞춘다(추정: 이동 때 다시 판정)
+        b["group_blocked"] = len(set(b.get("ids") or []) & blocked)
         b.pop("ids", None)
         return b
 
@@ -600,6 +620,11 @@ def _moved(db) -> set[int]:
 
 def all_dropped_groups(db) -> int:
     """완전중복·연사 묶음 중 구성원 전원이 버림(또는 이미 옮김)인 묶음 수 — 확인창 경고 줄(이동은 moves 가 거부)."""
+    return all_dropped(db)[0]
+
+
+def all_dropped(db) -> tuple[int, set[int]]:
+    """(전원 버림 묶음 수, 그 묶음들에서 아직 안 옮긴 버림 항목 id)."""
     c = db.conn()
     kinds = config.MOVE_GUARD_GROUP_KINDS
     moved = {r[0] for r in c.execute("SELECT DISTINCT item_id FROM moves WHERE state='done'")}
@@ -610,11 +635,13 @@ def all_dropped_groups(db) -> int:
                        f"WHERE g.kind IN ({','.join('?' * len(kinds))})", kinds):
         mem.setdefault(r[0], []).append(r[1])
     n = 0
+    blocked: set[int] = set()
     for ids in mem.values():
         live = [i for i in ids if i not in gone]
         if live and all(i in drop or i in moved for i in live) and any(i in drop and i not in moved for i in live):
             n += 1
-    return n
+            blocked.update(i for i in live if i in drop and i not in moved)
+    return n, blocked
 
 
 def _batch_bytes(root, batch: str) -> int:
@@ -728,6 +755,12 @@ def make_handler(app: App):
                 return self._err(400, "bad_request", str(e))
             except KeyError as e:
                 return self._err(404, "not_found", f"없음: {e}")
+            except (sqlite3.Error, OSError) as e:       # 하드가 빠졌으면 500 대신 안내(T10a)
+                off = app.offline_reason()
+                if off:
+                    return self._err(503, "root_offline", off)
+                traceback.print_exc()
+                return self._err(500, "internal", f"{type(e).__name__}: {e}")
             except Exception as e:                      # noqa: BLE001
                 traceback.print_exc()
                 return self._err(500, "internal", f"{type(e).__name__}: {e}")
