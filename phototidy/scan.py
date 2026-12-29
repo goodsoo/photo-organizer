@@ -232,6 +232,7 @@ def iter_folders(root: str, scope: Scope | None = None,
 
 _EDIT_RE = re.compile(config.EDIT_STEM_RE, re.I)
 _DUP_RE = re.compile(config.DUP_SUFFIX_RE)
+_TIDY_RE = re.compile(config.TIDY_SUFFIX_RE)
 
 
 def _kind_of(ext: str) -> str | None:
@@ -241,6 +242,27 @@ def _kind_of(ext: str) -> str | None:
         return "video"
     if ext in config.RAW_EXTS:
         return "raw"
+    return None
+
+
+def edit_base_stem(stem_name: str, known) -> str | None:
+    """편집본 stem 이면 원본 stem 의 ckey(known 안에 있을 때만), 아니면 None.
+
+    ` (tidy-N)` 접미는 떼고 패턴을 본다. 원본 후보는 같은 접미를 단 이름 → 접미 없는 이름 순
+    (묶음은 통째로 접미사가 붙으므로 보통 둘 다 같은 접미).
+    """
+    core, suf = stem_name, ""
+    t = _TIDY_RE.match(stem_name)
+    if t:
+        core, suf = t.group("core"), t.group("suf")
+    m = _EDIT_RE.match(core)
+    if not m:
+        return None
+    base = m.group("base") if m.group("base") is not None else m.group("head") + m.group("pre") + m.group("num")
+    for cand in ((base + suf, base) if suf else (base,)):
+        k = ckey(cand)
+        if k in known and k != ckey(stem_name):
+            return k
     return None
 
 
@@ -292,11 +314,7 @@ def build_groups(entries: list[FileEntry],
     rep_of_stem = {s: sorted(v, key=_photo_rank)[0] for s, v in by_stem.items()}
 
     def edit_base(p: FileEntry) -> str | None:
-        m = _EDIT_RE.match(split_ext(p.name)[0])
-        if not m:
-            return None
-        base = ckey(m.group("pre") + m.group("num"))
-        return base if base in rep_of_stem else None
+        return edit_base_stem(split_ext(p.name)[0], rep_of_stem)
 
     photo_group: dict[int, Group] = {}                     # id(FileEntry) -> Group
     for p in sorted(photos, key=lambda e: e.name):

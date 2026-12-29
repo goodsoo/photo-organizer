@@ -437,7 +437,7 @@ def _store_token(db: TidyDB, token: str, scope, ids: list[int]) -> None:
 def basket_summary(db: TidyDB, root, scope=None) -> dict:
     """버림 결정 항목들의 바구니 요약 + confirm_token (§9.2 확인창 · §10 /api/basket).
 
-    반환: {count, bytes, companions, named_faces, protected_skipped, gone_skipped, edited_count,
+    반환: {count, bytes, companions, named_faces, protected_skipped, gone_skipped, edited_count, raw_count,
            info_only_here_count, confirm_token, ids}
     - 보호(★5·xmp 파싱 실패)는 count 에서 빠지고 protected_skipped 로만 센다(P2).
     - 토큰은 meta 에 보관(서버 재시작에도 유효). 이동 때 같은 범위로 다시 계산해 맞아야 옮긴다.
@@ -447,8 +447,9 @@ def basket_summary(db: TidyDB, root, scope=None) -> dict:
     movable, tokened = [], []
     protected = gone = 0
     out = {"count": 0, "bytes": 0, "companions": 0, "named_faces": 0, "protected_skipped": 0,
-           "gone_skipped": 0, "edited_count": 0, "info_only_here_count": 0}
+           "gone_skipped": 0, "edited_count": 0, "raw_count": 0, "info_only_here_count": 0}
     facts: dict[int, _XmpFacts] = {}
+    extras: dict[int, set] = {}                         # F10: 이 항목에 딸린 RAW·편집본 역할
     for r in rows:
         if r["gone"]:
             gone += 1
@@ -469,6 +470,9 @@ def basket_summary(db: TidyDB, root, scope=None) -> dict:
         out["companions"] += len(files) - 1
         if any(f["role"] == "edit" for f in files):
             out["edited_count"] += 1
+        if any(f["role"] == "raw" for f in files):
+            out["raw_count"] += 1
+        extras[r["id"]] = {f["role"] for f in files if f["role"] in ("raw", "edit")}
         if fx.has_persons or r["id"] in named_db:
             out["named_faces"] += 1
 
@@ -480,27 +484,35 @@ def basket_summary(db: TidyDB, root, scope=None) -> dict:
     for g in c.execute("SELECT g.id AS gid, gm.item_id AS iid FROM groups g JOIN group_members gm "
                        "ON gm.group_id=g.id WHERE g.kind='dup'"):
         dup_members.setdefault(g["gid"], []).append(g["iid"])
-    keeper_info: dict[int, bool] = {}
+    keeper_info: dict[int, tuple[bool, set]] = {}
 
-    def info_of(iid: int) -> bool:
+    def info_of(iid: int) -> tuple[bool, set]:
+        """(xmp 정보 또는 라이브 있음, RAW·편집본 역할 집합)"""
         if iid not in keeper_info:
             row = c.execute("SELECT i.*, NULL AS d_size, NULL AS d_mtime, NULL AS d_at FROM items i WHERE id=?",
                             (iid,)).fetchone()
             if row is None:
-                keeper_info[iid] = False
+                keeper_info[iid] = (False, set())
             else:
                 files = _bundle_files(db, root, row, live=False)
-                keeper_info[iid] = _xmp_facts(root, files).has_info or any(f["role"] == "live" for f in files)
+                keeper_info[iid] = (_xmp_facts(root, files).has_info or any(f["role"] == "live" for f in files),
+                                    {f["role"] for f in files if f["role"] in ("raw", "edit")})
         return keeper_info[iid]
 
     for iid in movable_ids:
-        if not facts[iid].has_info:
+        mine_extra = extras.get(iid, set())
+        if not facts[iid].has_info and not mine_extra:
             continue
         for mem in dup_members.values():
             if iid not in mem:
                 continue
             keepers = [m for m in mem if m not in movable_ids and m not in moved]
-            if keepers and not any(info_of(k) for k in keepers):
+            if not keepers:
+                continue
+            ki = [info_of(k) for k in keepers]
+            lost_info = facts[iid].has_info and not any(h for h, _ in ki)
+            lost_extra = bool(mine_extra - set().union(*(e for _, e in ki)))   # F10: RAW·편집본이 이 사본에만
+            if lost_info or lost_extra:
                 out["info_only_here_count"] += 1
                 break
 

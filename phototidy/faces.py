@@ -769,7 +769,7 @@ def xmp_write_batch(db, root, scope=None) -> dict:
         if plan.error:
             res["errors"].append({"item_id": iid, "rel": it["rel"], "error": plan.error})
             continue
-        wr = xmp.apply_write(plan, bdir)
+        wr = xmp.apply_write(plan, bdir, root=root)      # 백업 = xmp-backup/<batch>/<rel> (P4)
         for cf in wr.conflicts:
             res["conflicts"].append(dict(cf, item_id=iid, rel=it["rel"]))
         if not wr.ok:
@@ -807,7 +807,10 @@ def xmp_undo_batch(db, root, batch: str) -> dict:
     for r in c.execute("SELECT id, item_id, path, added FROM xmp_writes WHERE batch=? ORDER BY id DESC",
                        (batch,)).fetchall():
         u = xmp.undo_write(json.loads(r["added"]), trash)
-        if u.ok:
+        if u.ok and u.action == "missing":               # F10: 사이드카가 없음 — 사진이 옮겨졌을 수 있다, 되돌린 게 아님
+            out["failed"].append({"item_id": r["item_id"], "path": r["path"], "missing": True,
+                                  "error": "사이드카를 찾지 못함(사진이 옮겨졌을 수 있음)"})
+        elif u.ok:
             out["undone"] += 1
         else:
             out["failed"].append({"item_id": r["item_id"], "path": r["path"], "error": u.error})

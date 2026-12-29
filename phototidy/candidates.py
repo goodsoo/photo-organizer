@@ -73,10 +73,17 @@ def folder_is_albums(folder: str) -> bool:
 
 
 def rep_rank_key(m: dict):
-    """작을수록 대표. m: rating, has_info, live, folder, ncomp, mtime, rel_nfc."""
+    """작을수록 대표. m: rating, has_info, live, folder, ncomp, mtime, rel_nfc (+ 선택 nrich).
+
+    F10: ★5 > 별점 > 정보 보유(xmp 인물·GPS·키워드) > 동반 파일 수(RAW·편집본·라이브) > 정리된 폴더
+    > 전체 동반 수 > `_albums` 아님 > 오래된 mtime > 경로. nrich 가 없으면 live 만으로 센다(옛 호출자 호환)."""
     rating = m["rating"] or 0
+    nrich = m.get("nrich")
+    if nrich is None:
+        nrich = 1 if m.get("live") else 0
     return (0 if rating == config.PROTECT_RATING else (1 if rating > 0 else 2),     # ★5 > 별점 있음 > 나머지
-            0 if (m["has_info"] or m["live"]) else 1,
+            0 if m["has_info"] else 1,
+            -int(nrich),
             0 if folder_is_clean(m["folder"]) else 1,
             -m["ncomp"],
             1 if folder_is_albums(m["folder"]) else 0,
@@ -114,6 +121,9 @@ def has_named_face(db, item_id: int) -> bool:
 
 def is_sure(db, item_id: int, reason: str, score: float | None, detail: dict) -> bool:
     row = db.conn().execute("SELECT rating FROM items WHERE id=?", (item_id,)).fetchone()
+    if db.conn().execute("SELECT 1 FROM companions WHERE item_id=? AND role IN ('raw','edit') LIMIT 1",
+                         (item_id,)).fetchone():                  # F10: RAW·편집본 딸린 사본은 일괄 아님
+        return False
     return sure_from(reason, score, detail, rating=row["rating"] if row else None,
                      named_face=(reason in ("dup", "screenshot") and has_named_face(db, item_id)))
 
@@ -177,6 +187,9 @@ def _load_rows(db, scope: Scope) -> list[dict]:
     q = ("SELECT i.*, q.blur, q.bright, q.dark_clip, q.dhash, q.face_q, q.is_utility, q.labels, "
          "m.make, (SELECT COUNT(*) FROM companions c WHERE c.item_id=i.id) AS ncomp, "
          "EXISTS(SELECT 1 FROM companions c WHERE c.item_id=i.id AND c.role='live') AS live, "
+         "EXISTS(SELECT 1 FROM companions c WHERE c.item_id=i.id AND c.role='raw') AS has_raw, "
+         "EXISTS(SELECT 1 FROM companions c WHERE c.item_id=i.id AND c.role='edit') AS has_edit, "
+         "(SELECT COUNT(*) FROM companions c WHERE c.item_id=i.id AND c.role IN ('raw','edit','live')) AS nrich, "
          "EXISTS(SELECT 1 FROM steps s WHERE s.item_id=i.id AND s.step='quality') AS q_done "
          "FROM items i LEFT JOIN quality q ON q.item_id=i.id LEFT JOIN item_meta m ON m.item_id=i.id "
          "WHERE i.gone=0 AND NOT EXISTS (SELECT 1 FROM moves mv WHERE mv.item_id=i.id AND mv.state='done')")
@@ -216,7 +229,8 @@ def rebuild_groups_and_reasons(db, scope=None, root=None,
         for i in ids:
             r = byid[i]
             mem.append({"id": i, "rating": r["rating"], "has_info": info_of(i)["any"], "live": bool(r["live"]),
-                        "folder": r["folder"], "ncomp": r["ncomp"], "mtime": r["mtime"], "rel_nfc": r["rel_nfc"]})
+                        "nrich": r["nrich"], "folder": r["folder"], "ncomp": r["ncomp"], "mtime": r["mtime"],
+                        "rel_nfc": r["rel_nfc"]})
         mem.sort(key=rep_rank_key)
         rep = mem[0]["id"]
         groups.append({"kind": "dup", "members": sorted(ids), "best": rep})
@@ -228,9 +242,15 @@ def rebuild_groups_and_reasons(db, scope=None, root=None,
                 continue
             ci = info_of(i)
             d = {"rep": rep, "n": len(ids)}
-            only = (ci["named"] and not rinfo["named"]) or (ci["gps"] and not rinfo["gps"])
+            # F10: 인물·GPS·키워드 + RAW·편집본 동반 — 이 사본에만 있으면 표시(일괄·제안대로에서 빠진다)
+            mine = {"named": ci["named"], "gps": ci["gps"], "keywords": ci["keywords"],
+                    "raw": bool(byid[i]["has_raw"]), "edit": bool(byid[i]["has_edit"])}
+            keep = {"named": rinfo["named"], "gps": rinfo["gps"], "keywords": rinfo["keywords"],
+                    "raw": bool(byid[rep]["has_raw"]), "edit": bool(byid[rep]["has_edit"])}
+            only = [k for k in mine if mine[k] and not keep[k]]
             if only:
                 d["info_only_here"] = 1
+                d["only"] = only
             reason_rows[(i, "dup")] = (1.0, d)
 
     # 2) 연사·비슷한 묶음 — 사진 중 품질 계산이 끝난 것(연사는 BurstUUID 만 있으면 됨)
@@ -356,6 +376,7 @@ _SURE_SQL = """(CASE
                ELSE 0 END) THEN 0
           WHEN r.reason IN ('dup','screenshot') AND EXISTS (SELECT 1 FROM faces f WHERE f.item_id=i.id
                AND f.person_id IS NOT NULL AND f.state!='rejected') THEN 0
+          WHEN EXISTS (SELECT 1 FROM companions c WHERE c.item_id=i.id AND c.role IN ('raw','edit')) THEN 0
           ELSE 1 END)
   ELSE 0 END)""" % {"prot": config.PROTECT_RATING, "shot": config.SCREENSHOT_SURE}
 

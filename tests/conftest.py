@@ -122,6 +122,60 @@ def build_tree(root: Path) -> dict[str, str]:
     return r
 
 
+def _img(path: Path, seed: int) -> None:
+    try:
+        make_image(path, seed, "HEIF" if path.suffix.lower() in (".heic", ".heif") else "JPEG")
+    except Exception:                                   # pillow-heif 가 없으면 JPEG 바이트로 대체
+        make_image(path, seed, "JPEG")
+
+
+def build_osx_tree(root: Path, sub: str = "osx") -> dict[str, str]:
+    """실제 내보내기 이름 형태(F10) — osxphotos `--filename "{created.strftime,%Y%m%d_%H%M%S}_{original_name}"`,
+    편집본 기본 `_edited` 접미, 사이드카 `<파일명>.xmp`, HFS+ ` (1)` 접미, 되돌리기 ` (tidy-N)` 접미.
+    출처: brain public/development/knowledge/icloud-photo-archive-workflow.md. 반환: 의미 이름 -> 상대경로."""
+    d = root / sub
+    r: dict[str, str] = {}
+    n = iter(range(500, 600))
+
+    def rel(p: Path) -> str:
+        return str(p.relative_to(root))
+
+    # A. 원본 HEIC + xmp + 라이브 MOV, osxphotos 편집본 `_edited.jpeg` + xmp + 편집본 라이브 MOV
+    a = "20250503_142209_IMG_1234"
+    _img(d / f"{a}.HEIC", next(n))
+    (d / f"{a}.HEIC.xmp").write_text(XMP_OSXPHOTOS.replace("<xmp:Rating>5</xmp:Rating>", ""), "utf-8")
+    touch(d / f"{a}.mov", b"live-orig")
+    _img(d / f"{a}_edited.jpeg", next(n))
+    (d / f"{a}_edited.jpeg.xmp").write_text(XMP_OSXPHOTOS.replace("<xmp:Rating>5</xmp:Rating>", ""), "utf-8")
+    touch(d / f"{a}_edited.mov", b"live-edit")
+    r["osx_orig"], r["osx_edited"] = rel(d / f"{a}.HEIC"), rel(d / f"{a}_edited.jpeg")
+    # B. 접두사 있는 사진 앱 편집본 `..._IMG_E5678.JPG` ↔ `..._IMG_5678.HEIC`
+    b = "20250503_142210_IMG_5678"
+    _img(d / f"{b}.HEIC", next(n))
+    _img(d / "20250503_142210_IMG_E5678.JPG", next(n))
+    r["pre_orig"], r["pre_edit"] = rel(d / f"{b}.HEIC"), rel(d / "20250503_142210_IMG_E5678.JPG")
+    # C. HFS+ 이름 충돌 ` (1)` — 다른 사진, 라이브 짝 안 지음
+    c = "20250503_142211_IMG_9999"
+    _img(d / f"{c}.HEIC", next(n))
+    _img(d / f"{c} (1).HEIC", next(n))
+    touch(d / f"{c} (1).mov", b"mov-dup")
+    r["hfs_a"], r["hfs_b"] = rel(d / f"{c}.HEIC"), rel(d / f"{c} (1).HEIC")
+    # D. 되돌리기 접미사가 붙은 묶음 `IMG_1 (tidy-2).HEIC` + `IMG_E1 (tidy-2).HEIC`
+    _img(d / "IMG_1 (tidy-2).HEIC", next(n))
+    _img(d / "IMG_E1 (tidy-2).HEIC", next(n))
+    r["tidy_orig"], r["tidy_edit"] = rel(d / "IMG_1 (tidy-2).HEIC"), rel(d / "IMG_E1 (tidy-2).HEIC")
+    # E. 편집본에만 접미사(원본은 그대로)
+    _img(d / "IMG_0009.HEIC", next(n))
+    _img(d / "IMG_E0009 (tidy-3).JPG", next(n))
+    r["tidy_only_orig"], r["tidy_only_edit"] = rel(d / "IMG_0009.HEIC"), rel(d / "IMG_E0009 (tidy-3).JPG")
+    return r
+
+
+@pytest.fixture
+def osx_tree(root):
+    return root, build_osx_tree(root)
+
+
 @pytest.fixture
 def root(tmp_path) -> Path:
     p = tmp_path / "사진"

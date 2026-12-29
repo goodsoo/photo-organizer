@@ -34,7 +34,12 @@ IGNORE_FILE_NAMES = frozenset({".ds_store", "thumbs.db", "desktop.ini"})
 IGNORE_FILE_PREFIXES = ("._",)          # AppleDouble
 
 # 동반 파일 묶기 (§5.4)
-EDIT_STEM_RE = r"^(?P<pre>[A-Za-z]+_)E(?P<num>\d+)$"   # IMG_E1234 -> IMG_1234
+# 편집본 stem -> 원본 stem (F10: 대소문자 무시)
+#   osxphotos 기본 편집본 접미  `20250503_142209_IMG_1234_edited` -> `20250503_142209_IMG_1234`  (base)
+#   사진 앱 편집본(접두 허용)   `20250503_142209_IMG_E1234` / `IMG_E1234` -> `..IMG_1234`       (head+pre+num)
+EDIT_STEM_RE = (r"^(?:(?P<base>.+)_edited"
+                r"|(?P<head>.*?)(?P<pre>[A-Za-z]+_)E(?P<num>\d+))$")
+TIDY_SUFFIX_RE = r"^(?P<core>.*?)(?P<suf> \(tidy-\d+\))$"   # 이동·되돌리기 충돌 접미사(MOVE_SUFFIX_FMT) — 편집본 짝 비교 전 뗀다
 DUP_SUFFIX_RE = r"^.*\s\(\d+\)$"                       # "IMG_1 (1)" : 라이브 짝을 stem 으로 안 지음
 
 # ---------------------------------------------------------------- 지문

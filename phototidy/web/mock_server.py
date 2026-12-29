@@ -237,7 +237,7 @@ class Mock:
         tok = hashlib.sha1(json.dumps(drop).encode()).hexdigest()[:16]
         return {"count": n, "bytes": sum(self.items[i]["size"] for i in drop), "companions": n * 2 // 3,
                 "named_faces": min(n, 2), "protected_skipped": 1 if n else 0, "confirm_token": tok,
-                "edited_count": 1 if n > 5 else 0,
+                "edited_count": 1 if n > 5 else 0, "raw_count": 1 if n > 7 else 0,
                 "info_only_here_count": sum(1 for i in drop if self.items[i]["protected"])}
 
     def move(self, token):

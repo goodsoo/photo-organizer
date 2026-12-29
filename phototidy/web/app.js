@@ -651,12 +651,13 @@ $('moveBtn').addEventListener('click', async () => {
     : blocked ? `${n(willMove)}장을 옮깁니다` : `${n(willMove)}장(${gb(b.bytes)})을 옮깁니다`;
   const rows = willMove ? [
     ['옮길 곳', `${S?.root ? esc(S.root) + '/' : ''}_삭제예정/`],
-    ['함께 옮길 파일', `${n(b.companions)}개 (xmp·라이브 사진 동영상·AAE)`],
+    ['함께 옮길 파일', `${n(b.companions)}개 (xmp·라이브 사진 동영상·AAE·RAW·편집본)`],
   ] : [['바구니', `${n(b.count)}장 모두 아래 이유로 옮기지 않습니다`]];
   if (blocked && willMove) rows.push(['빠지는 사진', `바구니 ${n(b.count)}장 중 ${n(blocked)}장`]);
   if (b.edited_count) rows.push(['편집본 포함', `${n(b.edited_count)}개`]);
+  if (b.raw_count) rows.push(['RAW 포함', `${n(b.raw_count)}개`]);
   if (b.named_faces) rows.push(['이름 붙은 얼굴 있는 사진', `${n(b.named_faces)}장`]);
-  if (b.info_only_here_count) rows.push(['이 사본에만 인물·위치 정보', `${n(b.info_only_here_count)}장`]);
+  if (b.info_only_here_count) rows.push(['이 사본에만 있는 정보', `${n(b.info_only_here_count)}장 (인물·위치·키워드·RAW·편집본)`]);
   if (b.all_members_dropped_groups) rows.push(['묶음 전원 버림', `${n(b.all_members_dropped_groups)}묶음, 남는 사진이 없어 이 묶음은 옮기지 않습니다`]);
   if (b.protected_skipped) rows.push(['보호돼 빠진 사진', `${n(b.protected_skipped)}장 (★5·xmp 읽기 실패)`]);
   $('confirmRows').innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');

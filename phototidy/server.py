@@ -389,6 +389,9 @@ class App:
     def _no_bulk(self, iid: int, detail: dict) -> bool:
         if detail.get("info") or detail.get("named") or detail.get("info_only_here"):
             return True
+        if self.db.conn().execute("SELECT 1 FROM companions WHERE item_id=? AND role IN ('raw','edit') LIMIT 1",
+                                  (iid,)).fetchone():               # F10: _bulk_blocked 과 같은 규칙
+            return True
         return candidates.has_named_face(self.db, iid)
 
     def _item_out(self, e: dict, for_reason: str | None = None) -> dict:
@@ -491,6 +494,10 @@ class App:
         if r["has_xmp"]:
             if candidates.xmp_info(self.db, self.root, r["id"])["any"]:
                 return True
+        # F10: RAW·편집본이 딸린 사본은 일괄·제안대로에서 뺀다(하나씩 고르게)
+        if c.execute("SELECT 1 FROM companions WHERE item_id=? AND role IN ('raw','edit') LIMIT 1",
+                     (r["id"],)).fetchone():
+            return True
         return candidates.has_named_face(self.db, r["id"])
 
     def decide(self, ids, state, bulk: bool = False) -> dict:
@@ -548,7 +555,7 @@ class App:
         self.need_root()
         if self.db is None:
             return {"count": 0, "bytes": 0, "companions": 0, "named_faces": 0, "protected_skipped": 0,
-                    "gone_skipped": 0, "edited_count": 0, "info_only_here_count": 0, "confirm_token": "",
+                    "gone_skipped": 0, "edited_count": 0, "raw_count": 0, "info_only_here_count": 0, "confirm_token": "",
                     "all_members_dropped_groups": 0, "group_blocked": 0, "preview": [], "reason_counts": {}}
         db = self.need_db()
         with self.mutex:
@@ -910,7 +917,12 @@ def detail_text(reason: str, d: dict) -> str:
     if reason == "dup":
         s = f"같은 파일 {d.get('n', 2)}장 중 사본"
         if d.get("info_only_here"):
-            s += " · 이 사본에만 인물/위치 정보"
+            only = d.get("only") if isinstance(d.get("only"), list) else None
+            if only:
+                lab = {"named": "인물", "gps": "위치", "keywords": "키워드", "raw": "RAW", "edit": "편집본"}
+                s += " · 이 사본에만 " + "·".join(lab.get(k, str(k)) for k in only)
+            else:
+                s += " · 이 사본에만 인물/위치 정보"
     elif reason in ("similar", "burst"):
         s = f"{'연사' if reason == 'burst' else '비슷한 사진'} {d.get('n', '')}장 묶음"
         if d.get("ham") is not None:

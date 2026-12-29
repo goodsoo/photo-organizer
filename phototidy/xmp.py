@@ -22,6 +22,8 @@ import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from .db import fullfsync, fullfsync_dir
+
 NS = {
     "x": "adobe:ns:meta/",
     "rdf": "http://www.w3.org/1999/02/22-rdf-syntax-ns#",
@@ -513,7 +515,7 @@ def _write_atomic(target: Path, text: str, verify, mode: int | None, exclusive: 
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
             f.write(text)
             f.flush()
-            os.fsync(f.fileno())
+            fullfsync(f.fileno())                    # F10: 이동 쪽과 같은 F_FULLFSYNC
         verify(Path(tmp))
         if mode is not None:
             os.chmod(tmp, mode)
@@ -545,24 +547,34 @@ def _write_atomic(target: Path, text: str, verify, mode: int | None, exclusive: 
                     raise
         else:
             os.replace(tmp, target)
+        fullfsync_dir(target.parent)
     except BaseException:
         if os.path.exists(tmp):
             os.unlink(tmp)
         raise
 
 
-def _backup_copy(src: Path, backup_dir: Path) -> Path:
-    backup_dir.mkdir(parents=True, exist_ok=True)
-    dst = backup_dir / src.name
+def _backup_copy(src: Path, backup_dir: Path, root=None) -> Path:
+    """백업 복사. root 를 주고 src 가 그 아래면 `backup_dir/<루트 기준 상대경로>`(P4 명세 구조),
+    아니면 `backup_dir/<파일명>`. 같은 자리에 이미 있으면 `-2`, `-3` … 접미(겹침 접미사)."""
+    dst = Path(backup_dir) / src.name
+    if root is not None:
+        try:
+            dst = Path(backup_dir) / Path(os.path.abspath(src)).relative_to(os.path.abspath(root))
+        except ValueError:
+            pass
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    base = dst
     n = 2
     while dst.exists():
-        dst = backup_dir / ("%s-%d%s" % (src.stem, n, src.suffix))
+        dst = base.parent / ("%s-%d%s" % (base.stem, n, base.suffix))
         n += 1
     shutil.copy2(src, dst)
+    fullfsync(dst)
     return dst
 
 
-def apply_write(plan: WritePlan, backup_dir: Path) -> WriteResult:
+def apply_write(plan: WritePlan, backup_dir: Path, root=None) -> WriteResult:
     """plan 을 실제로 쓴다. 원본은 실패 시 그대로.
 
     순서: 쓰기 직전 계획 재계산(그 사이 파일이 바뀌었을 수 있음) → 기존 사이드카 백업 복사
@@ -578,7 +590,7 @@ def apply_write(plan: WritePlan, backup_dir: Path) -> WriteResult:
     backup = None
     try:
         if fresh.target_exists:
-            backup = _backup_copy(target, Path(backup_dir))
+            backup = _backup_copy(target, Path(backup_dir), root)
             text = _read_text(target)
             root = _parse_text(text)
             mb = _RE_XP_BEGIN.search(text)
