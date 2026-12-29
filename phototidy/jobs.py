@@ -154,13 +154,15 @@ class JobRunner:
     def _run_analyze(self, steps: list[str]) -> None:
         try:
             self._analyze(steps)
-            self._finish()
-            if not self.cancel_ev.is_set():             # 끝까지 감(F6 M1): 화면 "분석 끝" 띠 + 다음에 열 때 "분석함"
-                self._set(finished=True)
+            # 끝까지 감(F6 M1): 화면 "분석 끝" 띠 + 다음에 열 때 "분석함". F9: running=False(_finish) 보다 먼저 기록해야
+            # 폴링이 "끝남"을 본 순간 finished·analyzed_at 이 이미 서 있다.
+            if not self.cancel_ev.is_set():
                 try:
                     self.db.set_meta("analyzed_at", str(int(time.time())))
                 except Exception:                        # noqa: BLE001 — 표시용 기록, 실패해도 분석은 끝남
                     pass
+                self._set(finished=True)
+            self._finish()
         except LowDiskSpace as e:
             self._finish(str(e))
         except Exception as e:                           # noqa: BLE001

@@ -6,7 +6,7 @@ import os
 import pytest
 
 from phototidy import config, preflight
-from tests.test_server import by_rel, client, make_tree, rooted, server, wait_job  # noqa: F401 — 픽스처 재사용
+from tests.test_server import by_rel, client, make_tree, rooted, server, wait_analyzed, wait_job  # noqa: F401 — 픽스처 재사용
 
 
 def _org(p) -> str:
@@ -16,7 +16,7 @@ def _org(p) -> str:
 def _analyzed(client):
     assert client.post("/api/scope", {"include": ["2025"]})[0] == 200
     assert client.post("/api/analyze", {})[0] == 200
-    return wait_job(client)
+    return wait_analyzed(client)
 
 
 # ---------------------------------------------------------------- H1

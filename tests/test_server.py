@@ -183,6 +183,14 @@ def wait_job(client, timeout=120):
     raise AssertionError("분석이 끝나지 않음")
 
 
+def wait_analyzed(client, timeout=120):
+    """분석이 오류 없이 끝나고 후보가 준비됐는지까지 확인(F9: 분석 실패가 빈 후보 IndexError 로 숨지 않게)."""
+    s = wait_job(client, timeout)
+    assert s["job"]["error"] is None, s["job"]
+    assert s["job"]["candidates_ready"] and s["job"]["finished"], s["job"]
+    return s
+
+
 def by_rel(items, rel):
     return next(i for i in items if i["rel"] == rel)
 
@@ -283,7 +291,7 @@ def test_full_flow(rooted, client, server):
 def test_all_members_dropped_warning(rooted, client):
     client.post("/api/scope", {"include": ["2025"]})
     client.post("/api/analyze", {})
-    wait_job(client)
+    wait_analyzed(client)
     c = client.get("/api/candidates?reason=dup")[1]
     a = by_rel(c["items"], "2025/misc/a.jpg")
     g = client.get(f"/api/groups/{a['group_id']}")[1]

@@ -14,13 +14,13 @@ import sqlite3
 import pytest
 
 from phototidy import jobs as jobs_mod
-from tests.test_server import by_rel, client, rooted, server, wait_job  # noqa: F401 — 픽스처 재사용
+from tests.test_server import by_rel, client, rooted, server, wait_analyzed, wait_job  # noqa: F401 — 픽스처 재사용
 
 
 def _analyzed(client):
     assert client.post("/api/scope", {"include": ["2025"]})[0] == 200
     assert client.post("/api/analyze", {})[0] == 200
-    wait_job(client)
+    wait_analyzed(client)
 
 
 def test_offline_root_gives_503_and_recovers(rooted, client):
