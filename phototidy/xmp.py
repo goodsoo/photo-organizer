@@ -518,15 +518,31 @@ def _write_atomic(target: Path, text: str, verify, mode: int | None, exclusive: 
         if mode is not None:
             os.chmod(tmp, mode)
         if exclusive:
+            linked = False
             try:
                 os.link(tmp, target)
-                os.unlink(tmp)
+                linked = True
             except FileExistsError:
                 raise
             except OSError:
+                linked = False
+            if linked:
+                try:
+                    os.unlink(tmp)                   # 링크는 이미 성공 — tmp 정리 실패는 쓰기 실패가 아님(F4)
+                except OSError:
+                    pass
+            else:
                 fd2 = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)   # 이미 있으면 FileExistsError
                 os.close(fd2)
-                os.replace(tmp, target)
+                try:
+                    os.replace(tmp, target)
+                except BaseException:
+                    try:                             # 우리가 잡아 둔 빈 자리 파일은 치운다
+                        if os.path.getsize(target) == 0:
+                            os.unlink(target)
+                    except OSError:
+                        pass
+                    raise
         else:
             os.replace(tmp, target)
     except BaseException:

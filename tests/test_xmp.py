@@ -1,5 +1,6 @@
 """phototidy/xmp.py 테스트 — 합성 osxphotos 형식 사이드카만 사용(개인 데이터 없음)."""
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -409,3 +410,41 @@ def test_create_new_sidecar_does_not_overwrite_racing_file(d, monkeypatch):
     assert not res.ok
     assert target.read_text(encoding="utf-8") == "누군가 먼저 만듦"
     assert not list(d.glob("._tmp-*"))
+
+
+# ---------------------------------------------------------------- F4 리뷰 후속
+
+
+def _ok(_p):
+    return None
+
+
+def test_exclusive_link_ok_but_tmp_unlink_fails_is_success(tmp_path, monkeypatch):
+    target = tmp_path / "a.jpg.xmp"
+    real_unlink = os.unlink
+    calls = []
+
+    def bad_unlink(p, *a, **k):
+        if "._tmp-" in str(p) and not calls:
+            calls.append(p)
+            raise PermissionError("tmp 지우기 실패(가짜)")
+        return real_unlink(p, *a, **k)
+    monkeypatch.setattr(xmp.os, "unlink", bad_unlink)
+    xmp._write_atomic(target, "<x/>", _ok, None, exclusive=True)        # 예외 없이 성공
+    assert target.read_text("utf-8") == "<x/>" and calls
+
+
+def test_exclusive_fallback_replace_failure_cleans_placeholder(tmp_path, monkeypatch):
+    target = tmp_path / "b.jpg.xmp"
+
+    def no_link(*a, **k):
+        raise OSError(45, "하드링크 안 됨(가짜)")
+
+    def bad_replace(*a, **k):
+        raise OSError(5, "replace 실패(가짜)")
+    monkeypatch.setattr(xmp.os, "link", no_link)
+    monkeypatch.setattr(xmp.os, "replace", bad_replace)
+    with pytest.raises(OSError):
+        xmp._write_atomic(target, "<x/>", _ok, None, exclusive=True)
+    assert not target.exists()                                           # 빈 자리 파일 없음
+    assert not [p for p in tmp_path.iterdir() if p.name.startswith("._tmp-")]

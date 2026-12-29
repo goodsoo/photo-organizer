@@ -408,3 +408,46 @@ def test_public_samples_dbscan(root, db, engine):
     assert s["unknown_count"] == 2 and len(s["clusters"]) == 2
     crop = faces.face_crop(db, root, s["clusters"][0]["faces"][0]["face_id"])
     assert crop[:2] == b"\xff\xd8"
+
+
+# ---------------------------------------------------------------- F4 리뷰 후속
+
+
+def test_redetect_carries_rejected_and_face_rejects(fake_setup):
+    root, db, eng, image_for = fake_setup
+    run_all(root, db, eng, image_for)
+    c2 = face_of(db, "C_2.jpg")
+    a1 = face_of(db, "A_1.jpg")
+    faces.remove_from_cluster(db, [c2["id"]])
+    faces.reject(db, [a1["id"]], a1["person_id"])
+    # 박스가 조금 움직여(IoU ≥ 0.5) 다시 검출되게: 단계 기록을 지우고 재실행
+    eng.table["C_2.jpg"] = [([0.31, 0.21, 0.61, 0.61], 0.9, eng.table["C_2.jpg"][0][2])]
+    with db.transaction() as tx:
+        tx.execute("DELETE FROM steps WHERE step=?", (config.STEP_FACES,))
+    faces.detect_faces(db, root, None, eng, image_for=image_for)
+    n2, na = face_of(db, "C_2.jpg"), face_of(db, "A_1.jpg")
+    assert n2["id"] != c2["id"] and n2["state"] == "rejected"
+    assert na["id"] != a1["id"]
+    rj = {r[0] for r in db.conn().execute("SELECT person_id FROM face_rejects WHERE face_id=?", (na["id"],))}
+    assert rj == {a1["person_id"]}
+    faces.match_faces(db)
+    faces.cluster_faces(db)
+    assert face_of(db, "A_1.jpg")["state"] == "unknown"                   # 다시 제안되지 않음
+    assert face_of(db, "C_2.jpg")["state"] == "rejected"                   # 다시 묶이지 않음
+    # 자리가 다르면(IoU < 0.5) 이월 안 함
+    eng.table["C_2.jpg"] = [([0.0, 0.0, 0.2, 0.2], 0.9, eng.table["C_2.jpg"][0][2])]
+    with db.transaction() as tx:
+        tx.execute("DELETE FROM steps WHERE step=?", (config.STEP_FACES,))
+    faces.detect_faces(db, root, None, eng, image_for=image_for)
+    assert face_of(db, "C_2.jpg")["state"] == "unknown"
+
+
+def test_xmp_undo_twice_is_noop(fake_setup):
+    root, db, eng, image_for = fake_setup
+    run_all(root, db, eng, image_for)
+    _confirm_suggestions(db)
+    w = faces.xmp_write_batch(db, root)
+    assert faces.xmp_undo_batch(db, root, w["batch"])["undone"] == w["written"]
+    u2 = faces.xmp_undo_batch(db, root, w["batch"])
+    assert u2 == {"batch": w["batch"], "undone": 0, "failed": [], "noop": True}
+    assert db.conn().execute("SELECT state FROM xmp_batches WHERE batch=?", (w["batch"],)).fetchone()[0] == "undone"

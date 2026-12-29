@@ -308,6 +308,14 @@ def detect_faces(db, root, item_ids: Iterable[int] | None, engine,
             spent += time.perf_counter() - t
             keep_boxes = [_box(x["box"]) for x in c.execute(
                 "SELECT box FROM faces WHERE item_id=? AND state='confirmed'", (iid,))]
+            # 지워질 얼굴의 사용자 판단(묶음에서 뺌=rejected · "이 사람 아님"=face_rejects)은 같은 자리
+            # (박스 IoU ≥ 0.5) 새 얼굴로 이월한다(F4) — 재검출해도 뺀 얼굴이 다시 묶이거나 제안되지 않게.
+            old_faces = []
+            for x in c.execute("SELECT id, box, state FROM faces WHERE item_id=? AND state!='confirmed'", (iid,)):
+                rj = [y[0] for y in c.execute("SELECT person_id FROM face_rejects WHERE face_id=?", (x["id"],))]
+                if x["state"] == "rejected" or rj:
+                    old_faces.append({"box": _box(x["box"]), "rejected": x["state"] == "rejected", "rejects": rj,
+                                      "used": False})
             c.execute("DELETE FROM face_meta WHERE face_id IN "
                       "(SELECT id FROM faces WHERE item_id=? AND state!='confirmed')", (iid,))
             c.execute("DELETE FROM face_rejects WHERE face_id IN "
@@ -319,10 +327,23 @@ def detect_faces(db, root, item_ids: Iterable[int] | None, engine,
                 box = [max(0.0, x0 / W), max(0.0, y0 / H), min(1.0, x1 / W), min(1.0, y1 / H)]
                 if any(_iou(box, k) >= 0.5 for k in keep_boxes):
                     continue                                 # 이미 확정된 얼굴과 같은 자리
-                c.execute("INSERT INTO faces(item_id, box, det, emb, person_id, source, state, cluster) "
-                          "VALUES(?,?,?,?,NULL,'auto','unknown',NULL)",
-                          (iid, json.dumps([round(v, 6) for v in box]), det,
-                           np.asarray(emb, dtype=np.float32).tobytes()))
+                prev = None
+                best_iou = 0.5
+                for o in old_faces:
+                    if not o["used"]:
+                        v = _iou(box, o["box"])
+                        if v >= best_iou:
+                            prev, best_iou = o, v
+                if prev is not None:
+                    prev["used"] = True
+                state = "rejected" if prev is not None and prev["rejected"] else "unknown"
+                fid = c.execute("INSERT INTO faces(item_id, box, det, emb, person_id, source, state, cluster) "
+                                "VALUES(?,?,?,?,NULL,'auto',?,NULL)",
+                                (iid, json.dumps([round(v, 6) for v in box]), det,
+                                 np.asarray(emb, dtype=np.float32).tobytes(), state)).lastrowid
+                if prev is not None:
+                    c.executemany("INSERT OR IGNORE INTO face_rejects(face_id, person_id) VALUES(?,?)",
+                                  [(fid, pid) for pid in prev["rejects"]])
                 summary["faces"] += 1
             _mark_step(c, iid)
             summary["done"] += 1
@@ -774,10 +795,13 @@ def xmp_undo_batch(db, root, batch: str) -> dict:
     반환 {batch, undone, failed[]}."""
     ensure_tables(db)
     c = db.conn()
-    if not c.execute("SELECT 1 FROM xmp_batches WHERE batch=?", (batch,)).fetchone():
+    row = c.execute("SELECT state FROM xmp_batches WHERE batch=?", (batch,)).fetchone()
+    if not row:
         raise KeyError(batch)
     trash = backup_dir(root, batch) / "undone"
     out = {"batch": batch, "undone": 0, "failed": []}
+    if row["state"] == "undone":                         # 이미 되돌린 묶음 — 아무것도 안 함(F4)
+        return dict(out, noop=True)
     for r in c.execute("SELECT id, item_id, path, added FROM xmp_writes WHERE batch=? ORDER BY id DESC",
                        (batch,)).fetchall():
         u = xmp.undo_write(json.loads(r["added"]), trash)
