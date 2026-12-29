@@ -167,3 +167,9 @@ JUDGE_SCORE_JUNK = 0.9                   # junk 판정 -> reasons 'claude' 점�
 JUDGE_VERDICTS = ("keep", "junk", "unsure")
 JUDGE_REASONS = ("screenshot", "document", "receipt", "meme", "accidental", "blurry", "dark", "duplicate", "other")
 JUDGE_NOTE_MAX = 200
+
+# ---------------------------------------------------------------- F4: 리뷰 후속
+DARK_VERY_BRIGHT_MAX = 15.0              # 평균 밝기가 이 미만이면 암부 클립 비율과 무관하게 어두움 후보
+LAST_ROOT_STATE_DIR = ".state.nosync"    # 워크트리(app_root) 안 — 마지막 루트 경로만(개인 데이터 아님)
+LAST_ROOT_FILE = "last_root.json"
+RECONCILE_MTIME_TOL_NS = 2_000_000_000   # 같은 크기 + mtime 이 이 안이면 같은 파일로 본다(FAT·exFAT 2초 해상도)

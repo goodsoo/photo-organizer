@@ -267,3 +267,30 @@ def test_list_candidates_fast_on_20k(db):
     cnt = candidates.count_candidates(db, ["2025"])
     assert cnt == {"candidates": n, "decided_drop": 0} and time.perf_counter() - t < 1.0
     assert candidates.list_candidates(db, ["2025"], sure=True)["total"] > 0
+
+
+# ---------------------------------------------------------------- F4 리뷰 후속
+
+
+def test_very_dark_is_candidate_regardless_of_clip():
+    base = {"rel": "2025/a.jpg", "w": 100, "h": 100, "make": "Apple", "blur": 500.0, "labels": None}
+    out = candidates.item_reasons(dict(base, bright=config.DARK_VERY_BRIGHT_MAX - 1, dark_clip=0.1))
+    assert "dark" in out and 0.0 < out["dark"][0] <= 1.0 and out["dark"][1]["clip"] == 0.1
+    # 경계 위(15~25)는 예전처럼 클립 비율이 높아야 함
+    assert "dark" not in candidates.item_reasons(dict(base, bright=config.DARK_VERY_BRIGHT_MAX + 1, dark_clip=0.1))
+    assert "dark" in candidates.item_reasons(dict(base, bright=config.DARK_VERY_BRIGHT_MAX + 1, dark_clip=0.9))
+    # 클립 값이 없어도 아주 어두우면 후보
+    assert "dark" in candidates.item_reasons(dict(base, bright=5.0, dark_clip=None, blur=None) | {"blur": 500.0})
+
+
+def test_broken_detail_json_does_not_break_listing(db, root):
+    save(blurred(base_image(1)), root / "2025" / "a.jpg")
+    pipeline(db, root)
+    iid = item_id(db, "2025/a.jpg")
+    with db.transaction() as c:
+        c.execute("INSERT INTO reasons(item_id, reason, score, detail) VALUES(?,?,?,?)",
+                  (iid, "dup", 1.0, "{broken"))
+    res = candidates.list_candidates(db, None, reason="dup")
+    assert res["total"] == 1 and res["items"][0]["id"] == iid
+    assert candidates.list_candidates(db, None, sure=True)["total"] == 1
+    assert candidates.count_candidates(db, None)["candidates"] == 1

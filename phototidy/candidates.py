@@ -142,9 +142,12 @@ def item_reasons(r: dict) -> dict[str, tuple[float, dict]]:
             if blur < config.BLUR_SURE_VAR:
                 d["zone"] = "sure"          # "확실" 구간 표시용 — 일괄 버튼은 없음
             out["blurry"] = (round(_clamp(1 - blur / config.BLUR_VAR_MAX), 3), d)
-        if clip is not None and bright < config.DARK_BRIGHT_MAX and clip > config.DARK_CLIP_MIN:
-            s = 0.5 * (1 - bright / config.DARK_BRIGHT_MAX) + 0.5 * (clip - config.DARK_CLIP_MIN) / (1 - config.DARK_CLIP_MIN)
-            out["dark"] = (round(_clamp(s), 3), {"bright": round(bright, 1), "clip": round(clip, 2)})
+        very_dark = bright < config.DARK_VERY_BRIGHT_MAX       # 아주 어두우면 암부 클립 비율과 무관(F4)
+        if bright < config.DARK_BRIGHT_MAX and (very_dark or (clip is not None and clip > config.DARK_CLIP_MIN)):
+            cl = max(0.0, (clip or 0.0) - config.DARK_CLIP_MIN)
+            s = 0.5 * (1 - bright / config.DARK_BRIGHT_MAX) + 0.5 * cl / (1 - config.DARK_CLIP_MIN)
+            out["dark"] = (round(_clamp(s), 3), {"bright": round(bright, 1),
+                                                 "clip": round(clip, 2) if clip is not None else None})
     # 스크린샷·문서: Vision 라벨 + isUtility, 또는 Make 없음 + 화면 비율 + 파일명
     best, d = 0.0, {}
     lab = None
@@ -347,9 +350,10 @@ def _reason_dict(db, item_id, reason, score, detail) -> dict:
 _SURE_SQL = """(CASE
   WHEN i.rating BETWEEN 1 AND %(prot)d - 1 THEN 0
   WHEN r.reason='dup' OR (r.reason='screenshot' AND COALESCE(r.score,0) >= %(shot)r) THEN
-    (CASE WHEN json_valid(r.detail) AND (COALESCE(json_extract(r.detail,'$.info'),0) <> 0
+    (CASE WHEN (CASE WHEN json_valid(r.detail) THEN (COALESCE(json_extract(r.detail,'$.info'),0) <> 0
                                          OR COALESCE(json_extract(r.detail,'$.named'),0) <> 0
-                                         OR COALESCE(json_extract(r.detail,'$.info_only_here'),0) <> 0) THEN 0
+                                         OR COALESCE(json_extract(r.detail,'$.info_only_here'),0) <> 0)
+               ELSE 0 END) THEN 0
           WHEN r.reason IN ('dup','screenshot') AND EXISTS (SELECT 1 FROM faces f WHERE f.item_id=i.id
                AND f.person_id IS NOT NULL AND f.state!='rejected') THEN 0
           ELSE 1 END)

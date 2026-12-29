@@ -962,3 +962,80 @@ def test_concurrent_moves_serialized_dup_group_guard(root, db, monkeypatch):
     assert results["x"].moved == 1
     assert results["y"].moved == 0 and reasons(results["y"]) == {ib: "group_all_dropped"}
     assert (root / "y/a.jpg").exists()
+
+
+# ---------------------------------------------------------------- F4 리뷰 후속
+
+
+def test_reconcile_same_size_but_different_mtime_is_emptied(root, db, tmp_path):
+    """휴지 쪽 파일을 캡틴이 비운 뒤 원위치에 같은 크기의 다른 파일이 생기면 '되돌려짐'이 아니라 '캡틴이 비움'."""
+    img(root, "a.jpg")
+    scan(db, root)
+    i = drop(db, root, "a.jpg")
+    res = go(db, root)[1]
+    man = json.loads(Path(res.manifest).read_text("utf-8"))
+    assert isinstance(man["bundles"][0]["files"][0]["mtime"], int)
+    os.rename(root / T / "a.jpg", tmp_path / "emptied.jpg")
+    shutil.copyfile(tmp_path / "emptied.jpg", root / "a.jpg")             # 같은 크기, 새 mtime
+    st = os.stat(root / "a.jpg")
+    os.utime(root / "a.jpg", ns=(st.st_atime_ns, st.st_mtime_ns + 10 * 10**9))
+    out = moves.reconcile(db, root)
+    assert [o["kind"] for o in out] == ["emptied"]
+    assert db.get_decision(i) == "drop"
+
+
+def test_reconcile_same_size_same_mtime_is_restored(root, db):
+    img(root, "a.jpg")
+    scan(db, root)
+    i = drop(db, root, "a.jpg")
+    res = go(db, root)[1]
+    os.rename(root / T / "a.jpg", root / "a.jpg")                         # 손으로 되돌림(mtime 유지)
+    out = moves.reconcile(db, root)
+    assert [o["kind"] for o in out] == ["restored_detected"] and o_batch(out) == res.batch
+    assert db.get_decision(i) == "undecided"
+
+
+def o_batch(out):
+    return out[0]["batch"]
+
+
+def test_reconcile_mtime_from_db_when_manifest_has_none(root, db, tmp_path):
+    img(root, "a.jpg")
+    scan(db, root)
+    drop(db, root, "a.jpg")
+    res = go(db, root)[1]
+    man = json.loads(Path(res.manifest).read_text("utf-8"))
+    for b in man["bundles"]:
+        for f in b["files"]:
+            f.pop("mtime", None)                                         # 옛 매니페스트
+    Path(res.manifest).write_text(json.dumps(man), "utf-8")
+    os.rename(root / T / "a.jpg", tmp_path / "x.jpg")
+    shutil.copyfile(tmp_path / "x.jpg", root / "a.jpg")
+    st = os.stat(root / "a.jpg")
+    os.utime(root / "a.jpg", ns=(st.st_atime_ns, st.st_mtime_ns + 10 * 10**9))
+    assert [o["kind"] for o in moves.reconcile(db, root)] == ["emptied"]
+
+
+def test_undo_prunes_empty_trash_folders_keeps_batches(root, db):
+    img(root, "2025/sub/deep/a.jpg")
+    img(root, "2025/keep/b.jpg")
+    scan(db, root)
+    drop(db, root, "2025/sub/deep/a.jpg")
+    res1 = go(db, root)[1]
+    drop(db, root, "2025/keep/b.jpg")
+    go(db, root)
+    assert (root / T / "2025/sub/deep/a.jpg").exists()
+    moves.undo_batch(db, root, res1.batch)
+    assert not (root / T / "2025/sub").exists()                          # 빈 폴더 정리
+    assert (root / T / "2025/keep/b.jpg").exists()                       # 남은 파일 폴더는 그대로
+    assert (root / T / ".batches").is_dir() and (root / T).is_dir()
+    assert (root / "2025/sub/deep/a.jpg").exists()
+
+
+def test_undo_from_manifest_prunes_empty_trash_folders(root, db):
+    img(root, "x/a.jpg")
+    scan(db, root)
+    drop(db, root, "x/a.jpg")
+    res = go(db, root)[1]
+    moves.undo_from_manifest(root, res.manifest)
+    assert not (root / T / "x").exists() and (root / T / ".batches").is_dir()

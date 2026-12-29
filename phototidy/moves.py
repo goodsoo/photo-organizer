@@ -665,7 +665,13 @@ def move_batch(db: TidyDB, root, confirm_token: str) -> MoveResult:
                 pass
         raise MoveRejected("volume", f"{config.TRASH_DIRNAME} 가 다른 볼륨에 있습니다")
 
-    # --- ① intent 커밋 + 매니페스트
+    # --- ① intent 커밋 + 매니페스트 (mtime_ns 도 기록 — reconcile 이 "원위치에 같은 파일" 판정에 씀, F4)
+    for _, files in plan:
+        for f in files:
+            try:
+                f["mtime"] = os.lstat(_abs(root, f["rel"])).st_mtime_ns
+            except OSError:
+                f["mtime"] = None
     now = int(time.time())
     with db.transaction() as tx:
         for iid, files in plan:
@@ -679,7 +685,7 @@ def move_batch(db: TidyDB, root, confirm_token: str) -> MoveResult:
         "trash": config.TRASH_DIRNAME,
         "bundles": [{"item_id": iid, "status": "intent", "suffix": files[0]["suffix"],
                      "files": [{"src": f["rel"], "dst": f"{config.TRASH_DIRNAME}/{f['dst']}", "role": f["role"],
-                                "size": f["size"]} for f in files]} for iid, files in plan],
+                                "size": f["size"], "mtime": f.get("mtime")} for f in files]} for iid, files in plan],
         "undo": [],
     }
     mpath = manifest_path(root, batch)
@@ -843,6 +849,25 @@ def _restore_bundles(root: str, bundles: list[dict], res: UndoResult, mpath: Pat
     return done_records, entry_id
 
 
+def _prune_empty_trash_dirs(root: str, records: list[dict]) -> None:
+    """되돌린 파일이 있던 `_삭제예정/` 안 폴더 중 빈 것만 지운다(os.rmdir — 비어 있을 때만 성공).
+    휴지 폴더 자체와 `.batches` 는 남긴다(F4)."""
+    troot = os.path.realpath(str(trash_root(root)))
+    keep = {troot, os.path.realpath(str(batches_dir(root)))}
+    dirs: set[str] = set()
+    for rec in records:
+        for f in rec.get("files", []):
+            d = os.path.dirname(os.path.realpath(_abs(root, f["dst"])))
+            while d.startswith(troot + os.sep) and d not in keep:
+                dirs.add(d)
+                d = os.path.dirname(d)
+    for d in sorted(dirs, key=lambda x: -x.count(os.sep)):     # 깊은 것부터
+        try:
+            os.rmdir(d)
+        except OSError:
+            pass                                                # 비어 있지 않음·없음 — 그대로
+
+
 def _finish_undo(mpath: Path, entry_id: str | None, records: list[dict], how: str) -> None:
     """intent 기록을 실제로 옮긴 파일만 담은 done 기록으로 바꾼다."""
     if not mpath.exists():
@@ -905,6 +930,26 @@ def _manifest_file_info(mpath: Path, warnings: list[str] | None = None) -> tuple
     return sizes, roles, undo
 
 
+def _manifest_mtimes(mpath: Path) -> dict:
+    """매니페스트 -> dst->mtime_ns (기록된 것만). 옛 매니페스트·읽기 실패면 빈 dict."""
+    try:
+        man = _read_json(mpath) if mpath.exists() else {}
+    except (OSError, ValueError):
+        return {}
+    return {f["dst"]: f["mtime"] for b in man.get("bundles", []) for f in b.get("files", [])
+            if isinstance(f.get("mtime"), int)}
+
+
+def _same_mtime(p: str, want) -> bool:
+    """want 가 없으면(기록 없음) 크기만으로 판정했던 예전 동작 그대로 True."""
+    if want is None:
+        return True
+    try:
+        return abs(os.stat(p).st_mtime_ns - int(want)) <= config.RECONCILE_MTIME_TOL_NS
+    except OSError:
+        return False
+
+
 @_serialized
 def undo_batch(db: TidyDB, root, batch: str) -> UndoResult:
     """이동 묶음 되돌리기. 되돌린 항목 결정 → 미결정, moves.state → undone."""
@@ -954,6 +999,7 @@ def undo_batch(db: TidyDB, root, batch: str) -> UndoResult:
             _finish_undo(mpath, entry_id, records, "db")
         except (OSError, ValueError) as e:
             res.warnings.append(f"매니페스트에 되돌리기 기록 실패: {e}")
+    _prune_empty_trash_dirs(root, records)
     return res
 
 
@@ -978,6 +1024,7 @@ def undo_from_manifest(root, manifest_file) -> UndoResult:
     records, entry_id = _restore_bundles(root, bundles, res, mpath, "manifest")
     if records or entry_id:
         _finish_undo(mpath, entry_id, records, "manifest")
+    _prune_empty_trash_dirs(root, records)
     return res
 
 
@@ -1054,9 +1101,10 @@ def reconcile(db: TidyDB, root) -> list[dict]:
 
     # --- done 인데 dst 없음: 되돌려졌나(같은 크기 파일이 restored_to·src 에) → 아니면 캡틴이 비움
     rows = c.execute(
-        "SELECT m.id, m.batch, m.item_id, m.src, m.dst, i.rel_nfc AS item_rel_nfc, i.size AS item_size "
-        "FROM moves m LEFT JOIN items i ON i.id=m.item_id WHERE m.state='done' ORDER BY m.id").fetchall()
+        "SELECT m.id, m.batch, m.item_id, m.src, m.dst, i.rel_nfc AS item_rel_nfc, i.size AS item_size, "
+        "i.mtime AS item_mtime FROM moves m LEFT JOIN items i ON i.id=m.item_id WHERE m.state='done' ORDER BY m.id").fetchall()
     infos: dict[str, tuple[dict, dict, dict]] = {}
+    mtimes: dict[str, dict] = {}
     hits: list[tuple] = []                                   # (row, restored_to, via, is_rep)
     emptied: dict[str, int] = {}
     for r in rows:
@@ -1065,24 +1113,28 @@ def reconcile(db: TidyDB, root) -> list[dict]:
         b = r["batch"]
         if b not in infos:
             infos[b] = _manifest_file_info(manifest_path(root, b))
+            mtimes[b] = _manifest_mtimes(manifest_path(root, b))
         sizes, roles, undo = infos[b]
         role = roles.get(r["dst"])
         is_rep = (role == "rep") if role else (
             r["item_rel_nfc"] is not None and ckey(r["src"]) == ckey(r["item_rel_nfc"]))
         size = sizes.get(r["dst"])
+        mt = mtimes[b].get(r["dst"])
+        cp = None
+        if not is_rep and (size is None or mt is None):
+            cp = c.execute("SELECT size, mtime FROM companions WHERE item_id=? AND rel_nfc=?",
+                           (r["item_id"], nfc(r["src"]))).fetchone()
         if size is None:
-            if is_rep:
-                size = r["item_size"]
-            else:
-                cp = c.execute("SELECT size FROM companions WHERE item_id=? AND rel_nfc=?",
-                               (r["item_id"], nfc(r["src"]))).fetchone()
-                size = cp["size"] if cp is not None else None
+            size = r["item_size"] if is_rep else (cp["size"] if cp is not None else None)
+        if mt is None:                       # 매니페스트에 없으면 DB(스캔 때 mtime_ns)
+            mt = r["item_mtime"] if is_rep else (cp["mtime"] if cp is not None else None)
         hit = None
         if size is not None:
             for t, via in [(t, "manifest") for t in undo.get(r["dst"], [])] + [(r["src"], "src")]:
                 p = _abs(root, t)
                 try:
-                    if os.path.isfile(p) and os.stat(p).st_size == size:
+                    # 같은 크기 + (기록이 있으면) 같은 mtime 이어야 "되돌려진 같은 파일" — 아니면 캡틴이 비움(F4)
+                    if os.path.isfile(p) and os.stat(p).st_size == size and _same_mtime(p, mt):
                         hit = (t, via)
                         break
                 except OSError:
