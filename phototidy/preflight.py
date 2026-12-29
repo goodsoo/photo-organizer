@@ -132,14 +132,23 @@ def write_rename_test(root: str) -> tuple[bool, str]:
 # ---------------------------------------------------------------- 중첩 루트
 
 
-def find_nested_roots(root: str, depth: int | None = None) -> dict[str, list[str]]:
-    """조상(상위 폴더) 중 `_organizer` 가 있는 곳과, 자손 중 `_organizer` 가 있는 곳(상대경로)."""
+def has_record(d: str, require_db: bool = True) -> bool:
+    """`d/_organizer` 가 있고(require_db 면 그 안에 DB 파일까지) — 실제 분석 기록이 있는 곳."""
+    org = os.path.join(d, config.ORGANIZER_DIRNAME)
+    if not os.path.isdir(org):
+        return False
+    return not require_db or os.path.isfile(os.path.join(org, config.DB_FILENAME))
+
+
+def find_nested_roots(root: str, depth: int | None = None, require_db: bool = False) -> dict[str, list[str]]:
+    """조상(상위 폴더) 중 `_organizer` 가 있는 곳과, 자손 중 `_organizer` 가 있는 곳(상대경로).
+    require_db=True 면 `_organizer` 안에 DB 가 있는(실제로 분석한) 곳만(F6)."""
     depth = config.NESTED_SCAN_DEPTH if depth is None else depth
     real = os.path.realpath(root)
     ancestors = []
     cur = os.path.dirname(real)
     while cur and cur != os.path.dirname(cur):
-        if os.path.isdir(os.path.join(cur, config.ORGANIZER_DIRNAME)):
+        if has_record(cur, require_db):
             ancestors.append(cur)
         cur = os.path.dirname(cur)
     descendants: list[str] = []
@@ -154,7 +163,7 @@ def find_nested_roots(root: str, depth: int | None = None) -> dict[str, list[str
         for n in names:
             p = os.path.join(d, n)
             if n == config.ORGANIZER_DIRNAME:
-                if d != real:
+                if d != real and has_record(d, require_db):
                     descendants.append(os.path.relpath(d, real))
                 continue
             if n.startswith(".") or n == config.TRASH_DIRNAME or not os.path.isdir(p) or os.path.islink(p):
@@ -317,13 +326,15 @@ def run_preflight(root: str, confirm_outside_volumes: bool = False, home: str | 
         res.free_bytes = 0
         res.warnings.append("여유 공간을 확인하지 못함")
     else:
-        if res.free_bytes < config.FREE_MIN_BYTES:
+        # F6: 50MB 미만만 시작 불가. 그 위로 부족하면 썸네일 예상 용량을 알려 주는 경고만.
+        if res.free_bytes < config.FREE_BLOCK_BYTES:
             res.ok = False
-            res.errors.append(f"여유 공간이 너무 적음({res.free_bytes // 1024 ** 2} MB)")
+            res.errors.append(f"여유 공간이 너무 적음({res.free_bytes // 1024 ** 2} MB) — 분석 기록을 쓸 자리가 없습니다")
         elif res.free_bytes < config.FREE_WARN_BYTES:
-            res.warnings.append(f"여유 공간이 적음({res.free_bytes // 1024 ** 2} MB) — 썸네일·DB 용량이 모자랄 수 있음")
+            per_k = config.THUMB_EST_BYTES * 1000 // 1_000_000
+            res.warnings.append(f"여유 공간 {res.free_bytes // 1024 ** 2} MB — 썸네일이 사진 1,000장에 약 {per_k} MB 를 씁니다")
 
-    res.nested = find_nested_roots(real)
+    res.nested = find_nested_roots(real, require_db=True)
     if res.nested["ancestors"]:
         res.warnings.append(f"상위 폴더에 이미 _organizer 가 있음: {res.nested['ancestors'][0]} — 그 폴더를 루트로 쓰길 권함")
     if res.nested["descendants"]:

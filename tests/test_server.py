@@ -311,6 +311,7 @@ def test_cancel_and_state_shape(rooted, client):
 
 def test_second_server_refused_by_lock(rooted, server):
     """같은 맥에서 살아 있는 다른 프로세스가 LOCK 을 쥐고 있으면 두 번째 서버는 시작 거부(P9)."""
+    server.app.ensure_db()                                               # LOCK 은 DB 를 만들 때 잡는다(F6)
     env = dict(os.environ, BROWSER="none")
     p = subprocess.run([sys.executable, "-m", "phototidy", "serve", "--port", "0", "--no-browser",
                         "--root", str(rooted)], cwd=str(REPO), env=env, capture_output=True, text=True,
@@ -327,6 +328,7 @@ def test_lock_released_on_close(tmp_path, root):
     make_tree(root)
     srv = Server(0, App(home=str(tmp_path / "h")))
     srv.app.set_root(str(root), confirm=True)
+    srv.app.ensure_db()
     assert preflight.read_lock(os.path.realpath(root))["pid"] == os.getpid()
     srv.close()
     assert preflight.read_lock(os.path.realpath(root)) is None
@@ -362,7 +364,7 @@ def people_srv(tmp_path, root):
     cl = Client(srv)
     assert cl.post("/api/root", {"path": str(root), "confirm": True})[0] == 200
     assert cl.post("/api/scope", {"include": ["2025"]})[0] == 200
-    db = srv.app.db
+    db = srv.app.ensure_db()                                             # 루트 고르기만으론 DB 를 안 만든다(F6)
     scan_into_db(db, str(root))
     eng = FakeEngine(table)
 
@@ -479,7 +481,7 @@ def test_xmp_preview_write_undo_via_api(people_srv):
 def scanned(rooted, server, client):
     """분석 없이 스캔만 + 범위 2025. 이유·묶음은 테스트가 직접 넣는다."""
     assert client.post("/api/scope", {"include": ["2025"]})[0] == 200
-    db = server.app.db
+    db = server.app.ensure_db()
     scan_into_db(db, str(rooted))
     ids = {r["rel"]: r["id"] for r in db.conn().execute("SELECT id, rel FROM items")}
     return db, ids

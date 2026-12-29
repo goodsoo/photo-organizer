@@ -161,6 +161,18 @@ function renderBand() {
     return;
   }
   const j = S?.job;
+  if (j && !j.running && !j.error && j.finished && j.kind === 'analyze') {
+    // 분석 끝 — 다음 분석을 시작하기 전까지 남긴다(F6 M1)
+    band.hidden = false;
+    $('bandFill').style.width = '100%';
+    text.innerHTML = `분석 끝 · 후보 <b class="tnum">${n(S.counts?.candidates)}장</b>`;
+    if (route !== 'cleanup') {
+      act.hidden = false;
+      act.textContent = '정리 후보 보기';
+      act.onclick = () => { location.hash = '#/cleanup'; };
+    }
+    return;
+  }
   if (!j || !j.step || (!j.running && !j.error && j.done >= j.total)) { band.hidden = true; return; }
   band.hidden = false;
   if (j.error) {
@@ -207,6 +219,8 @@ window.addEventListener('hashchange', onRoute);
 // ================= 시작 =================
 let browsePath = '/Volumes';
 let scopeDirs = null;
+let pickerOpen = false;   // 루트를 고른 뒤 [다른 폴더 열기] 로 다시 고르는 중(F6 H1)
+const SAFE_LINE = '<p class="small muted safe-line">사진은 지우지 않아요. 버림은 <code>_삭제예정/</code> 으로 옮기고 되돌릴 수 있어요.</p>';
 
 async function renderStart() {
   view.innerHTML = `<div class="start"><h1 style="margin-bottom:16px">정리할 폴더</h1>
@@ -214,7 +228,7 @@ async function renderStart() {
     <div id="startBody"><p class="loading">상태를 읽는 중</p></div></div>`;
   if (!S) await pollState();
   if (!S) return;
-  if (!S.root) return renderPicker();
+  if (!S.root || pickerOpen) return renderPicker();
   renderRootFixed();
 }
 
@@ -238,12 +252,14 @@ async function renderPicker() {
       ${d.parent ? '<button type="button" class="btn quiet small" id="upBtn">위로</button>' : ''}</div>
     ${d.dirs.length ? `<ul class="dirlist">${d.dirs.map((x) => `<li><button type="button" class="row-btn" data-path="${esc(x.path)}"><span>${esc(x.name)}</span><span class="go">열기</span></button></li>`).join('')}</ul>`
       : '<p class="muted" style="margin:8px 0 16px">하위 폴더 없음</p>'}
-    <div class="scope-foot"><button type="button" class="btn primary" id="pickBtn" ${d.path === '/Volumes' ? 'disabled' : ''}>이 폴더로 시작</button></div>
+    <div class="scope-foot"><button type="button" class="btn primary" id="pickBtn" ${d.path === '/Volumes' ? 'disabled' : ''}>이 폴더로 시작</button>
+      ${S?.root ? '<button type="button" class="btn quiet" id="pickCancel">취소</button>' : ''}</div>
     <p class="err" id="pickErr" role="alert" hidden></p>
-  </section>`;
+  </section>${SAFE_LINE}`;
   body.querySelectorAll('.row-btn').forEach((b) => b.addEventListener('click', () => { browsePath = b.dataset.path; renderPicker(); }));
   $('upBtn')?.addEventListener('click', () => { browsePath = d.parent; renderPicker(); });
   $('pickBtn').addEventListener('click', () => pickRoot(d.path));
+  $('pickCancel')?.addEventListener('click', () => { pickerOpen = false; renderStart(); });
   $('lastBtn')?.addEventListener('click', () => pickRoot(last));
 }
 
@@ -256,9 +272,14 @@ async function pickRoot(path) {
       if (e.code !== 'needs_confirm' || !confirm(`${e.message}\n\n그래도 이 폴더로 시작할까요?`)) throw e;
       await api('/api/root', { path, confirm: true });
     }
+    pickerOpen = false;
+    scopeDirs = null;                 // 새 루트의 범위 폴더를 다시 읽는다
+    C.reason = null;
+    C.basket = null;
     S = await api('/api/state');
     renderTop();
-    renderRootFixed();
+    renderBand();
+    renderStart();
   } catch (e) {
     const p = $('pickErr');
     if (!p) return showError(e);
@@ -275,16 +296,24 @@ async function renderRootFixed() {
   const warns = (pf.warnings || []).filter((w) => w.level !== 'block');
   const fsName = { hfs: 'HFS+', apfs: 'APFS', exfat: 'exFAT', msdos: 'FAT', ntfs: 'NTFS' }[pf.fs] || pf.fs || '알 수 없음';
   body.innerHTML = `<section class="panel">
-      <p class="root-big">${esc(S.root)}</p>
+      <div class="pathline root-line"><p class="root-big">${esc(S.root)}</p>
+        <button type="button" class="btn small" id="repickBtn">다른 폴더 열기</button></div>
       <div class="stack">
         ${pf.writable
-          ? `<p class="status">${esc(fsName)} · 쓰기 가능. 분석 기록은 이 하드의 <code>_organizer/</code> 에 저장됩니다.</p>`
+          ? `<p class="status">${esc(fsName)} · 쓰기 가능. <span id="orgNote">${orgNote()}</span></p>`
           : blocks.length ? '' : `<p class="status bad">${esc(fsName)} · 쓸 수 없음</p>`}
         ${blocks.map((w) => `<p class="status bad">${esc(w.text)}</p>`).join('')}
         ${warns.map((w) => `<p class="status">${esc(w.text)}</p>`).join('')}
       </div>
-    </section>
+    </section>${SAFE_LINE}
     <section class="panel" id="scopePanel"><h2>범위</h2><p class="loading">폴더를 읽는 중</p></section>`;
+  $('repickBtn').addEventListener('click', () => {
+    pickerOpen = true;
+    const up = S.root.split('/').slice(0, -1).join('/');
+    browsePath = up.startsWith('/Volumes') ? up : '/Volumes';
+    renderStart();
+  });
+  updateStartLive();
   if (!scopeDirs) {
     try {
       scopeDirs = (await api('/api/dirs?path=')).dirs.map((x) => x.name);
@@ -343,7 +372,14 @@ async function startAnalyze() {
     updateStartLive();
   }
 }
+function orgNote() {
+  return `분석 기록은 ${S?.has_db ? '이' : '분석을 시작하면 이'} 폴더의 <code>_organizer/</code> 에 저장됩니다.`;
+}
 function updateStartLive() {
+  const on = $('orgNote');
+  if (on && S) on.innerHTML = orgNote();
+  const rp = $('repickBtn');
+  if (rp && S) rp.disabled = !!S.job?.running;   // 분석·모델 받기 중엔 루트를 못 바꾼다(서버도 409)
   const btn = $('analyzeBtn');
   if (!btn || !S) return;
   const running = !!S.job?.running && S.job.step !== 'model';
@@ -420,8 +456,9 @@ function renderCandBody() {
   C.sel = -1;
   if (!d.items.length) {
     let msg = `<b>${esc(name)} 후보 없음</b>`;
-    if (allZero && !S?.counts?.items) msg = '<b>아직 분석한 사진이 없습니다</b><p style="margin-top:12px"><a class="btn primary" href="#/start">범위 고르기</a></p>';
-    else if (allZero) msg = `<b>버릴 후보가 없습니다</b>${S?.job?.running ? '분석이 진행되면 여기에 쌓입니다.' : ''}`;
+    if (allZero && S?.job?.running) msg = '<b>분석 중</b>분석이 진행되면 여기에 쌓입니다.';
+    else if (allZero && S?.analyzed) msg = '<b>정리할 후보가 없어요</b>';
+    else if (allZero) msg = '<b>아직 분석한 사진이 없습니다</b><p style="margin-top:12px"><a class="btn primary" href="#/start">범위 고르기</a></p>';
     if (C.reason === 'claude') msg += 'Claude Code 에서 /photo-tidy 로 판단을 받을 수 있어요.';
     body.innerHTML = `<div class="cand-head"><h1>${esc(name)}</h1></div><div class="empty">${msg}</div>`;
     return;
@@ -434,6 +471,7 @@ function renderCandBody() {
   const bulk = d.sure ? `<div class="bulk"><button type="button" class="btn quiet small" id="bulkBtn"></button></div>` : '';
   body.innerHTML = `<div class="cand-head"><h1>${esc(name)} <span class="tnum">${n(total)}장</span></h1>
       ${sr ? `<span class="muted tnum">점수 ${sr[1] === sr[0] ? sr[0].toFixed(2) : `${sr[1].toFixed(2)} ~ ${sr[0].toFixed(2)}`}</span>` : ''}<span class="sp"></span>${pager}</div>
+    <p class="small muted keys">x 버림 · s 남김 · u 미결정 · 스페이스 크게 보기</p>
     ${bulk}<div id="candGrid" class="${GROUP_REASONS.has(C.reason) ? 'groups' : ''}"></div>`;
   $('prevPg')?.addEventListener('click', () => goCleanup(C.reason, d.page - 1));
   $('nextPg')?.addEventListener('click', () => goCleanup(C.reason, d.page + 1));
@@ -618,6 +656,16 @@ $('moveBtn').addEventListener('click', async () => {
   if (b.all_members_dropped_groups) rows.push(['묶음 전원 버림', `${n(b.all_members_dropped_groups)}묶음 — 남는 사진이 없어 이 묶음은 옮기지 않습니다`]);
   if (b.protected_skipped) rows.push(['보호돼 빠진 사진', `${n(b.protected_skipped)}장 (★5·xmp 읽기 실패)`]);
   $('confirmRows').innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
+  // 무엇을 옮기는지: 썸네일 줄(최대 24장) + 다른 탭의 버림이 섞였으면 한 줄 + 되돌리기 안내(F6 H3)
+  const pv = willMove ? (b.preview || []) : [];
+  const strip = $('confirmThumbs');
+  strip.innerHTML = pv.map((x) => `<span class="cthumb" title="${esc(x.rel)}"><img alt="${esc(base(x.rel))}"></span>`).join('')
+    + (b.count > pv.length && pv.length ? `<span class="muted small tnum more">외 ${n(b.count - pv.length)}장</span>` : '');
+  strip.querySelectorAll('img').forEach((img, k) => fillImg(img, pv[k].thumb));
+  strip.hidden = !pv.length;
+  const inTab = (b.reason_counts || {})[C.reason] ?? 0;
+  $('confirmOther').hidden = !willMove || !C.reason || inTab >= b.count;
+  $('confirmUndo').hidden = !willMove;
   $('confirmOk').textContent = willMove ? `${n(willMove)}장 옮기기` : '옮길 사진 없음';
   $('confirmOk').disabled = !willMove;
   $('confirmErr').hidden = true;
@@ -634,9 +682,11 @@ $('confirmOk').addEventListener('click', async () => {
     C.lastBatch = r.batch;
     const done = $('basketDone');
     done.hidden = false;
-    done.innerHTML = `<b class="tnum">${n(r.moved)}장 옮김</b>${r.skipped?.length ? `<span class="tnum">건너뜀 ${n(r.skipped.length)}</span>` : ''}
+    const skips = (r.skip_groups || []).map((g) => `<li><span class="tnum">${esc(g.text)} ${n(g.count)}</span>${g.names.length ? ` · ${g.names.map(esc).join(', ')}` : ''}${g.more ? ` <span class="muted">외 ${n(g.more)}</span>` : ''}</li>`).join('');
+    done.innerHTML = `<div class="done-line"><b class="tnum">${n(r.moved)}장 옮김</b>${r.skipped?.length ? `<span class="tnum">건너뜀 ${n(r.skipped.length)}</span>` : ''}
       ${r.moved ? '<button type="button" class="link" id="undoLast">되돌리기</button>' : ''}
-      <span class="muted">공간은 <code>_삭제예정/</code> 을 직접 비워야 생깁니다</span>`;
+      <span class="muted">공간은 <code>_삭제예정/</code> 을 직접 비워야 생깁니다</span></div>
+      ${skips ? `<ul class="skips small">${skips}</ul>` : ''}`;
     if (r.moved) $('undoLast').addEventListener('click', () => undoMove(r.batch, true));
     await renderCleanup();
     done.hidden = false;
@@ -669,10 +719,23 @@ function fillLoupe() {
   const img = $('loupeImg');
   img.removeAttribute('src');
   fillImg(img, `/photo/${it.id}`);
-  $('loupeRel').textContent = it.rel;
-  const rows = (it.reasons || []).map((r) => [REASON_NAME[r.reason] || r.reason, `${esc(r.detail || '')} <span class="muted tnum">점수 ${Number(r.score).toFixed(2)}</span>`]);
-  if (it.size) rows.push(['용량', gb(it.size)]);
-  $('loupeRows').innerHTML = rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${v}</dd>`).join('');
+  $('loupeRel').textContent = base(it.rel);
+  $('loupeDir').textContent = dir(it.rel);
+  const paint = (info) => {
+    if (C.cells[C.sel]?.it !== it) return;   // 그새 다른 사진으로 넘어감
+    const rows = (it.reasons || []).map((r) => [REASON_NAME[r.reason] || r.reason, `${esc(r.detail || '')} <span class="muted tnum">점수 ${Number(r.score).toFixed(2)}</span>`]);
+    const size = info?.size ?? it.size;
+    if (size) rows.push(['용량', gb(size)]);
+    if (info?.w && info?.h) rows.push(['해상도', `<span class="tnum">${n(info.w)} × ${n(info.h)}</span>`]);
+    if (info?.taken_at) rows.push(['촬영일', `<span class="tnum">${esc(String(info.taken_at).replace('T', ' ').slice(0, 16))}</span>`]);
+    if (info?.rating) rows.push(['별점', `★${n(info.rating)}`]);
+    const x = info?.xmp || {};
+    const xs = [x.named && '인물 이름', x.gps && '위치', x.keywords && '키워드'].filter(Boolean);
+    if (xs.length) rows.push(['xmp 정보', xs.join(' · ')]);
+    $('loupeRows').innerHTML = rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${v}</dd>`).join('');
+  };
+  paint(null);
+  api(`/api/items/${it.id}`).then(paint, () => {});
   const dd = $('loupeDecide');
   dd.innerHTML = `<button type="button" class="dbtn" data-st="drop" aria-pressed="${it.decision === 'drop'}">버림</button><button type="button" class="dbtn" data-st="keep" aria-pressed="${it.decision === 'keep'}">남김</button>`;
   dd.querySelectorAll('.dbtn').forEach((b) => b.addEventListener('click', () => decide([it], it.decision === b.dataset.st ? 'none' : b.dataset.st)));
@@ -851,6 +914,7 @@ function renderPeopleNoModel() {
     <section class="panel"><h2>얼굴 인식</h2>
       <div class="stack">
         <p class="status">${downloading ? '얼굴 모델을 받는 중' : j?.step === 'model' && j.error ? '모델을 받지 못함' : '얼굴 모델 없음'}</p>
+        <p>얼굴 인식 모델(약 280MB)을 이 맥에 받아요. 아래는 모델 제작자의 사용 조건 원문입니다.</p>
         <p class="lic">${lic}</p>
         <div class="row-gap"><button type="button" class="btn primary" id="modelBtn" ${downloading ? 'disabled' : ''}>모델 받기</button>
           <span class="muted small tnum" id="peopleProg">${downloading ? `받는 중 ${n(j.done)} / ${n(j.total)}MB` : ''}</span></div>
@@ -1228,7 +1292,7 @@ async function renderHistory() {
     <section class="panel"><h2>옮긴 묶음</h2>
       ${moves.length ? `<p class="small muted" style="margin-bottom:8px">되돌린 사진의 결정은 미결정으로 바뀝니다.</p>
         <table><thead><tr><th>날짜</th><th class="r">장수</th><th class="r">용량</th><th>상태</th><th></th></tr></thead><tbody>
-        ${moves.map((m) => `<tr><td class="tnum">${when(m.at)}</td><td class="r">${n(m.count)}장</td><td class="r">${gb(m.bytes || 0)}</td>
+        ${moves.map((m) => `<tr><td class="tnum"><button type="button" class="disclose" aria-expanded="false" data-batch="${esc(m.batch)}">${when(m.at)}</button></td><td class="r">${n(m.count)}장</td><td class="r">${gb(m.bytes || 0)}</td>
           <td>${moveState[m.state] || esc(m.state)}</td>
           <td class="r">${m.state === 'done' ? `<button type="button" class="btn quiet small" data-undo="${esc(m.batch)}">되돌리기</button>` : ''}</td></tr>`).join('')}
         </tbody></table>` : '<p class="muted">아직 옮긴 사진이 없습니다.</p>'}
@@ -1247,11 +1311,34 @@ async function renderHistory() {
     ${rec.length ? `<section class="panel"><h2>시작 때 점검에서 맞지 않은 것 <span class="tnum muted">${n(rec.length)}</span></h2>
       <table><thead><tr><th>묶음</th><th>파일</th><th>내용</th></tr></thead><tbody>
       ${rec.map((r) => `<tr><td class="tnum">${esc(r.batch)}</td><td>${esc(r.rel)}</td><td>${esc(r.text || r.kind)}</td></tr>`).join('')}</tbody></table></section>` : ''}`;
+  $('histBody').querySelectorAll('.disclose').forEach((b) => b.addEventListener('click', () => toggleBatch(b)));
   $('histBody').querySelectorAll('[data-undo]').forEach((b) => b.addEventListener('click', () => { b.disabled = true; undoMove(b.dataset.undo, false); }));
   $('histBody').querySelectorAll('[data-xundo]').forEach((b) => b.addEventListener('click', async () => {
     b.disabled = true;
     try { await api('/api/xmp/undo', { batch: b.dataset.xundo }); renderHistory(); } catch (e) { showError(e); b.disabled = false; }
   }));
+}
+
+// 이동 묶음 펼치기: 어떤 사진이 들어 있는지(F6 H3)
+async function toggleBatch(b) {
+  const tr = b.closest('tr');
+  const open = b.getAttribute('aria-expanded') === 'true';
+  if (open) {
+    b.setAttribute('aria-expanded', 'false');
+    if (tr.nextElementSibling?.classList.contains('batch-files')) tr.nextElementSibling.remove();
+    return;
+  }
+  b.setAttribute('aria-expanded', 'true');
+  const row = document.createElement('tr');
+  row.className = 'batch-files';
+  row.innerHTML = '<td colspan="5"><p class="loading small">목록을 읽는 중</p></td>';
+  tr.after(row);
+  try {
+    const d = await api(`/api/history/move/${encodeURIComponent(b.dataset.batch)}`);
+    row.firstElementChild.innerHTML = `<ul class="files">${d.items.map((x) => `<li>${esc(x.rel)}${x.files > 1 ? ` <span class="muted tnum">+${n(x.files - 1)}개</span>` : ''}</li>`).join('')}</ul>`;
+  } catch (e) {
+    row.firstElementChild.innerHTML = `<p class="err">${esc(e.message)}</p>`;
+  }
 }
 
 // ---------- 시작 ----------

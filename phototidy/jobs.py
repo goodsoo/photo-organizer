@@ -65,7 +65,7 @@ class JobRunner:
         self.lock = threading.Lock()
         self.state = {"step": None, "done": 0, "total": 0, "running": False, "error": None, "folder": None,
                       "folders_done": 0, "folders_total": 0, "candidates_ready": False, "kind": None,
-                      "warnings": []}
+                      "warnings": [], "finished": False}
 
     # ------------------------------------------------------------ 공개
     def snapshot(self) -> dict:
@@ -85,7 +85,7 @@ class JobRunner:
             self.cancel_ev = threading.Event()
             want = [s for s in (steps or STEPS) if s in STEPS] or list(STEPS)
             self.state.update(step="scan", done=0, total=0, running=True, error=None, folder=None,
-                              folders_done=0, folders_total=0, kind="analyze", warnings=[])
+                              folders_done=0, folders_total=0, kind="analyze", warnings=[], finished=False)
             self.thread = threading.Thread(target=self._run_analyze, args=(want,), name="phototidy-job",
                                            daemon=True)
             self.thread.start()
@@ -150,6 +150,12 @@ class JobRunner:
         try:
             self._analyze(steps)
             self._finish()
+            if not self.cancel_ev.is_set():             # 끝까지 감(F6 M1): 화면 "분석 끝" 띠 + 다음에 열 때 "분석함"
+                self._set(finished=True)
+                try:
+                    self.db.set_meta("analyzed_at", str(int(time.time())))
+                except Exception:                        # noqa: BLE001 — 표시용 기록, 실패해도 분석은 끝남
+                    pass
         except Exception as e:                           # noqa: BLE001
             if not os.path.isdir(self.root):            # 하드가 빠짐(T10a): 원문 예외 대신 안내
                 self._finish("하드가 분리되어 분석을 멈췄습니다. 다시 연결한 뒤 '이어 하기'를 누르면 이어집니다.")

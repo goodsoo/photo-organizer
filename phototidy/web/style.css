@@ -249,3 +249,29 @@ td:last-child, th:last-child { padding-right: 0; }
 #nameHint { margin-top: 8px; min-height: 20px; }
 .namecreate { display: flex; align-items: center; gap: 12px; margin-top: 4px; }
 .namecreate span { font-weight: 650; }
+
+/* ---------- F6: QA 지적 ---------- */
+.root-line { align-items: flex-start; }
+.root-line .root-big { flex: 1; min-width: 0; margin-bottom: 0; }
+.root-line .btn { flex: none; }
+.root-line + .stack { margin-top: 12px; }
+.safe-line { margin: 8px 0 16px; }
+.keys { margin: -4px 0 16px; }
+.cthumbs { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; margin-bottom: 16px; }
+.cthumb { width: 48px; height: 48px; border-radius: var(--r-thumb); background: var(--tile); overflow: hidden; display: flex; align-items: center; justify-content: center; }
+.cthumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.cthumbs .more { margin-left: 8px; }
+#confirmOther { margin-top: 16px; font-weight: 650; }
+#confirmUndo { margin-top: 8px; }
+#confirmOther[hidden] + #confirmUndo { margin-top: 16px; }
+.basket-done { flex-direction: column; align-items: flex-start; gap: 4px; min-width: 0; }
+.done-line { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+.skips { list-style: none; margin: 0; padding: 0; color: var(--ink-2); overflow-wrap: anywhere; }
+.disclose { font: inherit; background: none; border: 0; padding: 0; color: var(--ink); cursor: pointer; display: inline-flex; gap: 6px; align-items: center; }
+.disclose::before { content: ""; width: 0; height: 0; border-left: 5px solid var(--ink-2); border-top: 4px solid transparent; border-bottom: 4px solid transparent; transition: transform 120ms ease-out; }
+.disclose[aria-expanded="true"]::before { transform: rotate(90deg); }
+.disclose:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+tr.batch-files td { background: var(--canvas); padding: 8px 12px; }
+tbody tr.batch-files:hover td { background: var(--canvas); }
+.files { list-style: none; margin: 0; padding: 0; font-size: 13px; overflow-wrap: anywhere; }
+.files li + li { margin-top: 2px; }

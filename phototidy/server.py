@@ -93,6 +93,7 @@ class App:
         self.scope: list[str] = []
         self.preflight: dict | None = None
         self.lock_held = False
+        self.force_lock = False
         self.job: JobRunner | None = None
         self.reconcile: list[dict] = []
         self.mutex = threading.RLock()
@@ -100,7 +101,11 @@ class App:
 
     # ------------------------------------------------------------ 루트
     def set_root(self, path: str, confirm: bool = False, force_lock: bool | None = None) -> dict:
-        """루트 고정. 거부 경로면 400, 확인이 필요하면 409(needs_confirm). 점검에서 막히면 200 + block 경고."""
+        """루트 고정. 거부 경로면 400, 확인이 필요하면 409(needs_confirm). 점검에서 막히면 200 + block 경고.
+
+        F6: 다시 부르면 기존 LOCK 을 풀고 새 루트로 바꾼다. 루트를 고르는 것만으로는 `_organizer/` 를 만들지 않는다 —
+        이미 `_organizer/` 가 있는(전에 분석한) 루트만 열 때 LOCK·DB 를 잡고, 처음 보는 루트는 [분석 시작] 등
+        DB 가 처음 필요할 때(`ensure_db`) 만든다."""
         if force_lock is None:
             force_lock = confirm
         if not isinstance(path, str) or not path.startswith("/"):
@@ -122,50 +127,80 @@ class App:
             warnings = [{"code": _err_code(e), "level": "block", "text": e} for e in pf.errors
                         if "다른 맥" not in e]
             warnings += [{"code": "warn", "level": "warn", "text": w} for w in pf.warnings]
-            db = None
-            if not pf.errors:
-                lk = preflight.acquire_lock(real, force=force_lock)
-                if not lk.ok:
-                    host = lk.info.get("host")
-                    text = (f"다른 맥({host})에서 사용 중입니다 (LOCK {lk.info.get('time')})" if lk.status == "other_host"
-                            else f"이미 실행 중인 phototidy 가 있습니다 (pid {lk.info.get('pid')})")
-                    warnings.append({"code": "locked", "level": "block", "text": text})
-                else:
-                    self.lock_held = True
-                    db = open_db(real)
-                    self._save_last_root(real)
-                    warnings += [{"code": "db", "level": "warn", "text": w} for w in db.warnings]
-                    from .meta import find_exiftool
-                    if not find_exiftool():
-                        warnings.append({"code": "exiftool_missing", "level": "warn",
-                                         "text": "exiftool 이 없어 촬영시각을 PIL 로만 읽습니다. 연사·라이브 사진 짝은 "
-                                                 "찾지 못합니다. brew install exiftool 후 다시 열면 됩니다."})
             self.root = real
-            self.db = db
-            writable = bool(db) and pf.writable
-            self.preflight = {"fs": pf.fs, "writable": writable, "free_bytes": pf.free_bytes,
-                              "warnings": warnings}
+            self.db = None
+            self.job = None
+            self.force_lock = force_lock
             self.scope = []
             self.reconcile = []
             self._counts = (0.0, None)
-            if db is not None:
+            self.preflight = {"fs": pf.fs, "writable": pf.writable and not pf.errors, "free_bytes": pf.free_bytes,
+                              "warnings": warnings}
+            self._save_last_root(real)
+            from .meta import find_exiftool
+            if not pf.errors and not find_exiftool():
+                warnings.append({"code": "exiftool_missing", "level": "warn",
+                                 "text": "exiftool 이 없어 촬영시각을 PIL 로만 읽습니다. 연사·라이브 사진 짝은 "
+                                         "찾지 못합니다. brew install exiftool 후 다시 열면 됩니다."})
+            if not pf.errors and os.path.isdir(os.path.join(real, config.ORGANIZER_DIRNAME)):
                 try:
-                    self.scope = json.loads(db.get_meta("scope") or "[]")
-                except ValueError:
-                    self.scope = []
-                self.job = JobRunner(db, real, lambda: list(self.scope), self._invalidate, self.app_root)
-                mv = load_moves()
-                if mv is not None:
-                    try:
-                        self.reconcile = mv.reconcile(db, real)
-                    except Exception as e:              # noqa: BLE001
-                        warnings.append({"code": "reconcile", "level": "warn", "text": f"이동 기록 점검 실패: {e}"})
-                for r in self.reconcile:
-                    if r.get("level") == "warn":
-                        warnings.append({"code": "reconcile", "level": "warn", "text": r.get("message", "")})
-            else:
-                self.job = None
+                    self._open_db()
+                except ApiError as e:
+                    warnings.append({"code": "locked", "level": "block", "text": e.message})
+                    self.preflight["writable"] = False
             return {"root": self.root, "preflight": self.preflight}
+
+    def _open_db(self):
+        """LOCK → DB 열기 → 작업·reconcile 준비. 실패(다른 프로세스·다른 맥 LOCK)면 ApiError 409(locked)."""
+        real = self.root
+        warnings = self.preflight["warnings"]
+        lk = preflight.acquire_lock(real, force=bool(getattr(self, "force_lock", False)))
+        if not lk.ok:
+            host = lk.info.get("host")
+            text = (f"다른 맥({host})에서 사용 중입니다 (LOCK {lk.info.get('time')})" if lk.status == "other_host"
+                    else f"이미 실행 중인 phototidy 가 있습니다 (pid {lk.info.get('pid')})")
+            raise ApiError(409, "locked", text)
+        self.lock_held = True
+        db = open_db(real)
+        warnings += [{"code": "db", "level": "warn", "text": w} for w in db.warnings]
+        self.db = db
+        saved = None
+        try:
+            saved = json.loads(db.get_meta("scope") or "null")
+        except ValueError:
+            saved = None
+        if self.scope:                                   # DB 가 생기기 전에 고른 범위(메모리) → DB 에 저장
+            db.set_meta("scope", json.dumps(self.scope, ensure_ascii=False))
+        elif isinstance(saved, list):
+            self.scope = saved
+        self.job = JobRunner(db, real, lambda: list(self.scope), self._invalidate, self.app_root)
+        mv = load_moves()
+        if mv is not None:
+            try:
+                self.reconcile = mv.reconcile(db, real)
+            except Exception as e:                      # noqa: BLE001
+                warnings.append({"code": "reconcile", "level": "warn", "text": f"이동 기록 점검 실패: {e}"})
+        for r in self.reconcile:
+            if r.get("level") == "warn":
+                warnings.append({"code": "reconcile", "level": "warn", "text": r.get("message", "")})
+        self._invalidate()
+        return db
+
+    def ensure_db(self):
+        """루트의 `_organizer/`(LOCK·DB)를 처음 필요할 때 만든다(F6). 이미 열려 있으면 그대로."""
+        with self.mutex:
+            if self.root is None:
+                raise ApiError(409, "no_root", "먼저 정리할 폴더(루트)를 고르세요")
+            if self.db is not None:
+                return self.need_db()
+            if self.job and self.job.running():
+                raise ApiError(409, "job_running", "다른 작업(모델 받기)이 끝난 뒤 다시 누르세요")
+            off = self.offline_reason()
+            if off:
+                raise ApiError(503, "root_offline", off)
+            if any(w.get("level") == "block" for w in (self.preflight or {}).get("warnings", [])):
+                raise ApiError(409, "not_writable", "이 루트에는 쓸 수 없어 분석을 시작할 수 없습니다")
+            return self._open_db()
 
     # ------------------------------------------------------------ 마지막 루트 (F4)
     def _last_root_file(self) -> Path:
@@ -214,19 +249,38 @@ class App:
 
     def offline_reason(self) -> str | None:
         """루트를 고정한 뒤 하드가 빠졌으면(루트 폴더나 DB 파일이 없음) 안내 문구, 아니면 None."""
-        if self.root is None or self.db is None:
+        if self.root is None:
             return None
-        if os.path.isdir(self.root) and os.path.isfile(self.db.path):
+        if os.path.isdir(self.root) and (self.db is None or os.path.isfile(self.db.path)):
             return None
         return OFFLINE_MSG.format(root=self.root)
 
-    def need_db(self):
-        if self.db is None:
+    def need_root(self) -> str:
+        """루트가 정해져 있고 연결돼 있어야 함(DB 는 없어도 됨)."""
+        if self.root is None:
             raise ApiError(409, "no_root", "먼저 정리할 폴더(루트)를 고르세요")
         off = self.offline_reason()
         if off:
             raise ApiError(503, "root_offline", off)
+        return self.root
+
+    def need_db(self):
+        self.need_root()
+        if self.db is None:
+            raise ApiError(409, "not_analyzed", "아직 분석하지 않은 폴더입니다 — 시작 탭에서 분석을 먼저 하세요")
         return self.db
+
+    def analyzed(self) -> bool:
+        """이 루트를 분석한 적이 있나(DB 의 analyzed_at, 옛 DB 는 사진이 하나라도 있으면)."""
+        db = self.db
+        if db is None or self.offline_reason():
+            return False
+        try:
+            if db.get_meta("analyzed_at"):
+                return True
+            return db.conn().execute("SELECT 1 FROM items LIMIT 1").fetchone() is not None
+        except sqlite3.Error:
+            return False
 
     def scope_obj(self) -> Scope:
         return Scope(self.scope)
@@ -264,14 +318,21 @@ class App:
     def state(self) -> dict:
         job = self.job.snapshot() if self.job else {"step": None, "done": 0, "total": 0, "running": False,
                                                     "error": None, "folder": None}
+        off = self.offline_reason()
+        try:
+            counts = self.counts()
+        except (sqlite3.Error, OSError):                # 재연결 직후 DB 가 잠깐 안 읽혀도 상태(=배너)는 갱신(F6 M4)
+            self._counts = (0.0, None)
+            counts = {"items": 0, "candidates": 0, "decided_drop": 0, "faces": 0, "persons": 0}
         return {"root": self.root, "last_root": self.last_root(), "scope": list(self.scope),
-                "preflight": self.preflight, "job": job,
-                "offline": self.offline_reason(), "counts": self.counts(), "model_ready": self.model_ready(),
+                "preflight": self.preflight, "job": job, "has_db": self.db is not None,
+                "analyzed": self.analyzed(),
+                "offline": off, "counts": counts, "model_ready": self.model_ready(),
                 "features": {"moves": load_moves() is not None, "faces": load_faces() is not None}}
 
     # ------------------------------------------------------------ 폴더 목록
     def dirs(self, path: str) -> dict:
-        if self.root is None:
+        if self.root is None or path.startswith("/"):
             p = path or config.VOLUMES_PREFIX
             if not p.startswith("/"):
                 raise ApiError(400, "outside_volumes", "루트를 고르기 전에는 /Volumes 아래 절대경로만 볼 수 있습니다")
@@ -284,15 +345,15 @@ class App:
                 raise ApiError(404, "not_found", "폴더가 없습니다")
             out = []
             for name in _subdirs(real):
+                if name in (config.ORGANIZER_DIRNAME, config.TRASH_DIRNAME):
+                    continue
                 full = os.path.join(norm, name)
                 if _under(os.path.realpath(full), vol):
                     out.append({"name": name, "path": full})
             parent = None if norm == vol else os.path.dirname(norm)
             return {"path": norm, "parent": parent, "dirs": out}
-        # 루트 고정 뒤: 루트 기준 상대만
-        self.need_db()
-        if path.startswith("/"):
-            raise ApiError(400, "relative_only", "루트를 고른 뒤에는 루트 기준 상대경로만 볼 수 있습니다")
+        # 루트 고정 뒤: 상대경로는 루트 기준
+        self.need_root()
         rel = _safe_rel(path)
         target = os.path.join(self.root, rel) if rel else self.root
         real = os.path.realpath(target)
@@ -306,7 +367,8 @@ class App:
     def set_scope(self, include) -> dict:
         if not isinstance(include, list) or not all(isinstance(x, str) for x in include):
             raise ApiError(400, "bad_scope", "include 는 폴더 이름 목록이어야 합니다")
-        db = self.need_db()
+        self.need_root()
+        db = self.db                                    # 아직 없으면 범위는 메모리에만 — [분석 시작] 때 DB 에 저장(F6)
         clean = []
         for x in include:
             rel = _safe_rel(x)
@@ -317,7 +379,8 @@ class App:
             if self.job and self.job.running():
                 raise ApiError(409, "job_running", "분석 중에는 범위를 바꿀 수 없습니다 — 먼저 멈추세요")
             self.scope = clean
-            db.set_meta("scope", json.dumps(clean, ensure_ascii=False))
+            if db is not None:
+                db.set_meta("scope", json.dumps(clean, ensure_ascii=False))
             self._invalidate()
         return {"scope": clean}
 
@@ -345,6 +408,13 @@ class App:
                 "is_best": bool(e.get("is_best"))}
 
     def list_candidates(self, reason: str | None, page: int, sure: bool) -> dict:
+        self.need_root()
+        if self.db is None:                              # 아직 분석 전(F6: DB 없음) → 빈 목록
+            if reason and reason not in config.CANDIDATE_REASONS:
+                raise ApiError(400, "bad_reason", f"모르는 이유: {reason}")
+            return {"reason": reason or config.CANDIDATE_REASONS[0], "page": 1, "pages": 1, "total": 0,
+                    "score_range": None, "sure": False, "items": [],
+                    "reasons": [{"reason": k, "count": 0} for k in config.CANDIDATE_REASONS]}
         db = self.need_db()
         sc = self.scope_obj()
         if not reason:
@@ -379,11 +449,11 @@ class App:
 
     # ------------------------------------------------------------ 결정
     def _decidable(self, ids) -> list:
-        db = self.need_db()
         if not isinstance(ids, list) or not ids or len(ids) > MAX_DECIDE_IDS:
             raise ApiError(400, "bad_ids", f"ids 는 1~{MAX_DECIDE_IDS}개 숫자 목록이어야 합니다")
         if not all(isinstance(i, int) and not isinstance(i, bool) for i in ids):
             raise ApiError(400, "bad_ids", "ids 는 숫자여야 합니다")
+        db = self.need_db()
         c = db.conn()
         moved = _moved(db)
         sc = self.scope_obj()
@@ -474,13 +544,34 @@ class App:
     # ------------------------------------------------------------ 바구니 · 이동
     def basket(self) -> dict:
         mv = _need(load_moves(), "이동")
+        self.need_root()
+        if self.db is None:
+            return {"count": 0, "bytes": 0, "companions": 0, "named_faces": 0, "protected_skipped": 0,
+                    "gone_skipped": 0, "edited_count": 0, "info_only_here_count": 0, "confirm_token": "",
+                    "all_members_dropped_groups": 0, "group_blocked": 0, "preview": [], "reason_counts": {}}
         db = self.need_db()
         with self.mutex:
             b = mv.basket_summary(db, self.root, self.scope)
         ng, blocked = all_dropped(db, self.scope_obj())
         b["all_members_dropped_groups"] = ng
         # 묶음 가드(moves)가 거부할 장수 — 확인창 버튼 장수를 실제로 옮길 장수에 맞춘다(추정: 이동 때 다시 판정)
-        b["group_blocked"] = len(set(b.get("ids") or []) & blocked)
+        ids = b.get("ids") or []
+        b["group_blocked"] = len(set(ids) & blocked)
+        # 확인창: 옮길 사진 썸네일 줄(최대 CONFIRM_THUMBS) + 이유별 장수(다른 탭의 버림이 섞였는지 화면이 판단, F6)
+        c = db.conn()
+        b["preview"] = []
+        for iid in ids[:config.CONFIRM_THUMBS]:
+            r = c.execute("SELECT rel FROM items WHERE id=?", (iid,)).fetchone()
+            if r is not None:
+                b["preview"].append({"id": iid, "rel": r["rel"], "thumb": f"/thumb/{iid}?s={config.THUMB_SMALL_EDGE}"})
+        rc: dict[str, int] = {}
+        if ids:
+            idset = set(ids)
+            for r in c.execute("SELECT item_id, reason FROM reasons"):
+                if r["item_id"] in idset:
+                    rc[r["reason"]] = rc.get(r["reason"], 0) + 1
+            rc["_none"] = len(idset - {r[0] for r in c.execute("SELECT DISTINCT item_id FROM reasons")})
+        b["reason_counts"] = rc
         b.pop("ids", None)
         return b
 
@@ -494,9 +585,52 @@ class App:
                 res = mv.move_batch(db, self.root, token)
             except mv.MoveRejected as e:
                 raise ApiError(409, e.code, e.message) from None
+            # 원본이 사라져 건너뛴 항목은 gone=1 — 바구니·후보에서 빠진다(F6 H2). 루트가 살아 있을 때만(하드 분리와 구분).
+            gone = []
+            if os.path.isdir(self.root):
+                for x in res.skipped:
+                    if x.get("reason") == "missing" and not os.path.lexists(os.path.join(self.root, x.get("rel") or "")):
+                        gone.append(x["item_id"])
+            if gone:
+                with db.transaction() as tx:
+                    tx.executemany("UPDATE items SET gone=1 WHERE id=?", [(i,) for i in gone])
             self._invalidate()
         out = res.to_dict()
+        out["skip_groups"] = skip_groups(out.get("skipped") or [])
         return out
+
+    def history_move(self, batch: str) -> dict:
+        """이동 묶음 하나의 파일 목록(F6 H3): 사진마다 원래 자리(rel)·동반 파일 수·상태."""
+        if not isinstance(batch, str) or not batch:
+            raise ApiError(400, "bad_batch", "batch 가 필요합니다")
+        self.need_root()
+        if self.db is None:
+            raise ApiError(404, "not_found", "이동 묶음이 없습니다")
+        db = self.need_db()
+        per: dict[int, dict] = {}
+        for r in db.conn().execute("SELECT m.item_id, m.src, m.state, i.rel FROM moves m "
+                                   "LEFT JOIN items i ON i.id=m.item_id WHERE m.batch=? ORDER BY m.id", (batch,)):
+            e = per.setdefault(r["item_id"], {"item_id": r["item_id"], "rel": None, "files": 0, "state": r["state"]})
+            e["files"] += 1
+            if e["rel"] is None or r["src"] == r["rel"]:
+                e["rel"] = r["src"]
+        if not per:
+            raise ApiError(404, "not_found", "이동 묶음이 없습니다")
+        items = sorted(per.values(), key=lambda x: x["rel"] or "")
+        return {"batch": batch, "items": items}
+
+    def item_detail(self, iid: int) -> dict:
+        """크게 보기(루페)용 상세(F6 M2): 파일명·크기·해상도·촬영일·별점·xmp 정보."""
+        r = self._item(iid)
+        info = {"named": False, "gps": False, "keywords": False, "any": False}
+        if r["has_xmp"]:
+            try:
+                info = candidates.xmp_info(self.db, self.root, iid)
+            except Exception:                           # noqa: BLE001 — 읽기 실패면 정보 없음으로
+                pass
+        return {"id": iid, "rel": r["rel"], "size": r["size"], "w": r["w"], "h": r["h"],
+                "taken_at": r["taken_at"], "rating": r["rating"], "has_xmp": bool(r["has_xmp"]),
+                "xmp": info, "gone": bool(r["gone"])}
 
     def undo_move(self, batch) -> dict:
         mv = _need(load_moves(), "이동")
@@ -513,6 +647,9 @@ class App:
 
     # ------------------------------------------------------------ 기록
     def history(self) -> dict:
+        self.need_root()
+        if self.db is None:
+            return {"moves": [], "xmp": [], "reconcile": [], "conflicts": []}
         db = self.need_db()
         c = db.conn()
         moves_out = []
@@ -557,6 +694,9 @@ class App:
 
     # ------------------------------------------------------------ 이미지
     def _item(self, iid: int):
+        self.need_root()
+        if self.db is None:
+            raise ApiError(404, "not_found", "사진이 없습니다")
         db = self.need_db()
         r = db.conn().execute("SELECT * FROM items WHERE id=?", (iid,)).fetchone()
         if r is None:
@@ -600,6 +740,10 @@ class App:
         """faces.people_summary + 화면용 덧붙임: model_ready, license_lines(모델 받기 옆 원문 두 줄),
         unknown_faces(묶음 없는 미배정·뺀 얼굴, 최대 PEOPLE_UNKNOWN_MAX — 모르는 얼굴 보기), faces_total."""
         f = self.faces_mod()
+        self.need_root()
+        if self.db is None:
+            return {"persons": [], "clusters": [], "suggestions": [], "model_ready": self.model_ready(),
+                    "license_lines": list(getattr(f, "LICENSE_LINES", ())), "unknown_faces": [], "faces_total": 0}
         db = self.need_db()
         out = f.people_summary(db, self.scope)
         out["model_ready"] = self.model_ready()
@@ -633,6 +777,29 @@ class App:
 
 
 # ====================================================================== 보조
+
+
+SKIP_TEXT = {
+    "missing": "파일 없음", "changed": "결정한 뒤 파일이 바뀜(미결정으로 되돌림)", "protected_rating5": "★5 보호",
+    "protected_xmp": "xmp 읽기 실패로 보호", "other_volume": "다른 볼륨에 있음",
+    "group_all_dropped": "묶음 전원 버림 — 남는 사진이 없음", "keeper_missing": "묶음의 남는 사진을 확인 못 함",
+    "move_failed": "옮기기 실패",
+}
+
+
+def skip_groups(skipped: list[dict]) -> list[dict]:
+    """옮기기 결과의 건너뜀을 사유별로: [{reason, text, count, names(최대 MOVE_SKIP_SHOW), more}] (F6 H2)."""
+    by: dict[str, list[str]] = {}
+    for x in skipped:
+        by.setdefault(x.get("reason") or "move_failed", []).append(os.path.basename(x.get("rel") or ""))
+    out = []
+    left = config.MOVE_SKIP_SHOW
+    for reason, names in by.items():
+        shown = names[:max(0, left)]
+        left -= len(shown)
+        out.append({"reason": reason, "text": SKIP_TEXT.get(reason, reason), "count": len(names),
+                    "names": shown, "more": len(names) - len(shown)})
+    return out
 
 
 def _err_code(text: str) -> str:
@@ -874,10 +1041,17 @@ def make_handler(app: App):
                 return self._json(200, app.basket())
             if p == "/api/history":
                 return self._json(200, app.history())
+            if p.startswith("/api/history/move/"):
+                return self._json(200, app.history_move(p[len("/api/history/move/"):]))
+            if p.startswith("/api/items/"):
+                return self._json(200, app.item_detail(_int_tail(p)))
             if p == "/api/people":
                 return self._json(200, app.people())
             if p == "/api/xmp/preview":
                 f = app.faces_mod()
+                app.need_root()
+                if app.db is None:                      # 분석 전: 기록할 이름 없음
+                    return self._json(200, {"photos": 0, "persons": [], "suggest_confirmed": 0, "cluster_named": 0})
                 return self._json(200, f.xmp_preview(app.need_db(), app.scope))
             if p.startswith("/thumb/"):
                 return self._send(200, app.thumb(_int_tail(p), q.get("s")), "image/jpeg")
@@ -885,6 +1059,9 @@ def make_handler(app: App):
                 return self._send(200, app.photo(_int_tail(p)), "image/jpeg")
             if p.startswith("/face/"):
                 f = app.faces_mod()
+                if app.db is None:
+                    app.need_root()
+                    raise ApiError(404, "not_found", "얼굴이 없습니다")
                 return self._send(200, f.face_crop(app.need_db(), app.root, _int_tail(p)), "image/jpeg")
             return self._err(404, "not_found", "없는 경로")
 
@@ -895,11 +1072,12 @@ def make_handler(app: App):
             if p == "/api/scope":
                 return self._json(200, app.set_scope(b.get("include")))
             if p == "/api/analyze":
-                app.need_db()
+                app.need_root()
                 if not app.preflight or not app.preflight.get("writable"):
                     raise ApiError(409, "not_writable", "이 루트에는 쓸 수 없어 분석을 시작할 수 없습니다")
                 if not app.scope:
                     raise ApiError(400, "no_scope", "범위를 하나 이상 고르세요")
+                app.ensure_db()
                 steps = b.get("steps")
                 if steps is not None and not (isinstance(steps, list) and all(isinstance(s, str) for s in steps)):
                     raise ApiError(400, "bad_steps", "steps 는 단계 이름 목록")
@@ -920,8 +1098,10 @@ def make_handler(app: App):
                 return self._json(200, app.undo_move(b.get("batch")))
             if p == "/api/model/download":
                 app.faces_mod()
-                if app.job is None:
-                    raise ApiError(409, "no_root", "먼저 루트를 고르세요")
+                app.need_root()
+                with app.mutex:
+                    if app.job is None:                 # 분석 전(DB 없음): 모델은 앱 폴더에 받으니 DB 없이 작업만
+                        app.job = JobRunner(None, app.root, lambda: list(app.scope), app._invalidate, app.app_root)
                 if not app.job.start_model_download():
                     raise ApiError(409, "job_running", "다른 작업이 진행 중입니다")
                 return self._json(200, {"started": True})

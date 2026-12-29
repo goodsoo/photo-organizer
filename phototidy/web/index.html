@@ -37,7 +37,10 @@
 
 <dialog class="confirm" id="confirm" aria-labelledby="confirmTitle">
   <h2 id="confirmTitle"></h2>
+  <div class="cthumbs" id="confirmThumbs" hidden></div>
   <dl class="kv" id="confirmRows"></dl>
+  <p class="small" id="confirmOther" hidden>다른 탭에서 버림 표시한 사진도 함께 옮겨집니다.</p>
+  <p class="small muted" id="confirmUndo" hidden>기록 탭에서 되돌릴 수 있어요.</p>
   <p class="err" id="confirmErr" role="alert" hidden></p>
   <div class="actions">
     <button type="button" class="btn quiet" id="confirmCancel">취소</button>
@@ -48,7 +51,7 @@
 <dialog class="loupe" id="loupe" aria-label="크게 보기">
   <div class="loupe-img"><img id="loupeImg" alt=""></div>
   <div class="loupe-side">
-    <p class="loupe-rel" id="loupeRel"></p>
+    <div><p class="loupe-rel" id="loupeRel"></p><p class="small muted" id="loupeDir"></p></div>
     <dl class="kv" id="loupeRows"></dl>
     <div class="decide" id="loupeDecide"></div>
     <button type="button" class="btn quiet" id="loupeClose">닫기</button>

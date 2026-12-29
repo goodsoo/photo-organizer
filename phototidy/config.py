@@ -173,3 +173,9 @@ DARK_VERY_BRIGHT_MAX = 15.0              # 평균 밝기가 이 미만이면 암
 LAST_ROOT_STATE_DIR = ".state.nosync"    # 워크트리(app_root) 안 — 마지막 루트 경로만(개인 데이터 아님)
 LAST_ROOT_FILE = "last_root.json"
 RECONCILE_MTIME_TOL_NS = 2_000_000_000   # 같은 크기 + mtime 이 이 안이면 같은 파일로 본다(FAT·exFAT 2초 해상도)
+
+# ---------------------------------------------------------------- F6: QA 지적 수정
+FREE_BLOCK_BYTES = 50 * 1024 ** 2        # 이 미만이면 시작 불가(그 위는 경고만 — FREE_MIN_BYTES 는 경고 문구 기준)
+THUMB_EST_BYTES = 200_000                # 사진 한 장당 썸네일 예상 용량(1024px JPEG, 추정치)
+MOVE_SKIP_SHOW = 20                      # 옮기기 결과에 보여 줄 건너뜀 파일명 최대 개수
+CONFIRM_THUMBS = 24                      # 옮기기 확인창 썸네일 최대 장수

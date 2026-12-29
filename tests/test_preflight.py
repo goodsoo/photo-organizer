@@ -96,9 +96,12 @@ def test_free_space(root, monkeypatch):
     import shutil
     from collections import namedtuple
     U = namedtuple("U", "total used free")
-    monkeypatch.setattr(shutil, "disk_usage", lambda p: U(10, 10, 100 * 1024 ** 2))
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: U(10, 10, 30 * 1024 ** 2))
     r = run_preflight(str(root), confirm_outside_volumes=True)
-    assert not r.ok
+    assert not r.ok                                                     # 50MB 미만만 막음(F6)
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: U(10, 10, 143 * 1024 ** 2))
+    r = run_preflight(str(root), confirm_outside_volumes=True)
+    assert r.ok and any("썸네일" in w for w in r.warnings)               # 그 위는 경고 + 썸네일 예상 용량
     monkeypatch.setattr(shutil, "disk_usage", lambda p: U(10, 10, 2 * 1024 ** 3))
     r = run_preflight(str(root), confirm_outside_volumes=True)
     assert r.ok and any("여유" in w for w in r.warnings)
@@ -122,6 +125,9 @@ def test_nested_roots(tmp_path):
     assert r["ancestors"] == [str(top.resolve())]
     r = find_nested_roots(str(top))
     assert r["descendants"] == ["2025"]
+    res = run_preflight(str(child), confirm_outside_volumes=True)
+    assert not any("상위" in w for w in res.warnings)                   # DB 없는 _organizer(열어보기만 함)는 무시(F6)
+    (top / "_organizer" / "tidy.sqlite3").write_bytes(b"")
     res = run_preflight(str(child), confirm_outside_volumes=True)
     assert any("상위" in w for w in res.warnings)
 
