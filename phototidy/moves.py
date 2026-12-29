@@ -992,6 +992,7 @@ def undo_batch(db: TidyDB, root, batch: str) -> UndoResult:
         for rec in records:
             tx.executemany("UPDATE moves SET state='undone', at=? WHERE id=?", [(now, x) for x in rec["rows"]])
             _reset_undecided(tx, rec["item_id"], now)
+            tx.execute("UPDATE items SET gone=0 WHERE id=?", (rec["item_id"],))   # 되돌린 항목은 다시 보임(F4)
             _apply_restored_rel(tx, rec["item_id"], rec["files"], res.warnings)
     db.fullfsync()
     if records or entry_id:
@@ -1150,6 +1151,7 @@ def reconcile(db: TidyDB, root) -> list[dict]:
                 tx.execute("UPDATE moves SET state='undone', at=? WHERE id=?", (now, r["id"]))
                 if is_rep:
                     _reset_undecided(tx, r["item_id"], now)
+                    tx.execute("UPDATE items SET gone=0 WHERE id=?", (r["item_id"],))
                 _apply_restored_rel(tx, r["item_id"], [{"src": r["src"], "restored_to": to}], warns)
         counts: dict[tuple[str, str], int] = {}
         for r, _, via, _ in hits:

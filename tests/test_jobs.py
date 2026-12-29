@@ -128,3 +128,22 @@ def test_only_one_job(db, root):
     assert j.start()
     assert j.start() is False or not j.running()
     j.join(120)
+
+
+def test_mark_missing_skips_moved_items(db, root):
+    """분석 도중 바구니에서 옮겨진 항목(moves intent/done)은 gone 으로 두지 않는다(F4)."""
+    import os
+    from phototidy.scan import scan_into_db
+    build(root)
+    scan_into_db(db, str(root))
+    ids = {r["rel"]: r["id"] for r in db.conn().execute("SELECT id, rel FROM items")}
+    a, b = ids["2025/f0/a.jpg"], ids["2025/f0/blur.jpg"]
+    os.rename(root / "2025/f0/a.jpg", root / "a-moved.jpg")
+    os.rename(root / "2025/f0/blur.jpg", root / "b-lost.jpg")
+    with db.transaction() as tx:
+        tx.execute("INSERT INTO moves(batch,item_id,src,dst,state,at) VALUES('b',?,?,?,'done',0)",
+                   (a, "2025/f0/a.jpg", "_삭제예정/2025/f0/a.jpg"))
+    j = JobRunner(db, root, lambda: ["2025"], app_root=root)
+    j._mark_missing([a, b])
+    gone = {r["id"]: r["gone"] for r in db.conn().execute("SELECT id, gone FROM items")}
+    assert gone[a] == 0 and gone[b] == 1

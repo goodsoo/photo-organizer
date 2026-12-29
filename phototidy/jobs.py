@@ -246,7 +246,10 @@ class JobRunner:
     def _mark_missing(self, ids: list[int]) -> None:
         """단계 도중 파일이 사라짐(이동 등) — 없는 항목만 gone=1."""
         with self.db.transaction() as c:
+            moving = {r[0] for r in c.execute("SELECT DISTINCT item_id FROM moves WHERE state IN ('intent','done')")}
             for i in ids:
+                if i in moving:
+                    continue                            # 분석 중 바구니에서 옮겨진 항목 — 사라진 게 아님(F4)
                 r = c.execute("SELECT rel FROM items WHERE id=?", (i,)).fetchone()
                 if r and not os.path.exists(os.path.join(self.root, r["rel"])):
                     c.execute("UPDATE items SET gone=1 WHERE id=?", (i,))

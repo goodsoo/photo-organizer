@@ -1039,3 +1039,17 @@ def test_undo_from_manifest_prunes_empty_trash_folders(root, db):
     res = go(db, root)[1]
     moves.undo_from_manifest(root, res.manifest)
     assert not (root / T / "x").exists() and (root / T / ".batches").is_dir()
+
+
+def test_scan_after_move_not_gone_and_undo_keeps_visible(root, db):
+    img(root, "2025/a.jpg")
+    scan(db, root)
+    i = drop(db, root, "2025/a.jpg")
+    res = go(db, root)[1]
+    scan(db, root)                                                        # 분석이 이동 뒤에 다시 스캔
+    gone = lambda: db.conn().execute("SELECT gone FROM items WHERE id=?", (i,)).fetchone()[0]  # noqa: E731
+    assert gone() == 0
+    with db.transaction() as tx:                                          # 예전 버전이 gone=1 로 남겼어도
+        tx.execute("UPDATE items SET gone=1 WHERE id=?", (i,))
+    u = moves.undo_batch(db, root, res.batch)
+    assert u.restored == 1 and gone() == 0
