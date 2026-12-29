@@ -229,7 +229,11 @@ async function renderPicker() {
     body.innerHTML = `<section class="panel"><p class="err">${esc(e.message)}</p></section>`;
     return;
   }
-  body.innerHTML = `<section class="panel">
+  const last = S?.last_root;   // 지난번에 고른 루트(있고 지금 연결돼 있을 때만 서버가 내려 줌)
+  body.innerHTML = `${last ? `<section class="panel" id="lastRoot">
+    <div class="pathline"><span class="muted">지난번:</span> <span class="cur">${esc(last)}</span>
+      <button type="button" class="btn primary small" id="lastBtn">이어서 열기</button></div>
+  </section>` : ''}<section class="panel">
     <div class="pathline"><span class="cur">${esc(d.path)}</span>
       ${d.parent ? '<button type="button" class="btn quiet small" id="upBtn">위로</button>' : ''}</div>
     ${d.dirs.length ? `<ul class="dirlist">${d.dirs.map((x) => `<li><button type="button" class="row-btn" data-path="${esc(x.path)}"><span>${esc(x.name)}</span><span class="go">열기</span></button></li>`).join('')}</ul>`
@@ -239,24 +243,28 @@ async function renderPicker() {
   </section>`;
   body.querySelectorAll('.row-btn').forEach((b) => b.addEventListener('click', () => { browsePath = b.dataset.path; renderPicker(); }));
   $('upBtn')?.addEventListener('click', () => { browsePath = d.parent; renderPicker(); });
-  $('pickBtn').addEventListener('click', async () => {
+  $('pickBtn').addEventListener('click', () => pickRoot(d.path));
+  $('lastBtn')?.addEventListener('click', () => pickRoot(last));
+}
+
+async function pickRoot(path) {
+  try {
     try {
-      try {
-        await api('/api/root', { path: d.path });
-      } catch (e) {
-        // /Volumes 밖·다른 맥 LOCK 은 확인 한 번 뒤 다시 (P9)
-        if (e.code !== 'needs_confirm' || !confirm(`${e.message}\n\n그래도 이 폴더로 시작할까요?`)) throw e;
-        await api('/api/root', { path: d.path, confirm: true });
-      }
-      S = await api('/api/state');
-      renderTop();
-      renderRootFixed();
+      await api('/api/root', { path });
     } catch (e) {
-      const p = $('pickErr');
-      p.hidden = false;
-      p.textContent = e.message;
+      // /Volumes 밖·다른 맥 LOCK 은 확인 한 번 뒤 다시 (P9)
+      if (e.code !== 'needs_confirm' || !confirm(`${e.message}\n\n그래도 이 폴더로 시작할까요?`)) throw e;
+      await api('/api/root', { path, confirm: true });
     }
-  });
+    S = await api('/api/state');
+    renderTop();
+    renderRootFixed();
+  } catch (e) {
+    const p = $('pickErr');
+    if (!p) return showError(e);
+    p.hidden = false;
+    p.textContent = e.message;
+  }
 }
 
 async function renderRootFixed() {
@@ -595,18 +603,21 @@ $('moveBtn').addEventListener('click', async () => {
   C.basket = b;
   paintBasket();
   if (!b.count) return;
-  $('confirmTitle').textContent = `${n(b.count)}장(${gb(b.bytes)})을 옮깁니다`;
-  const rows = [
+  const blocked = Math.min(b.count, b.group_blocked || 0);
+  const willMove = b.count - blocked;   // 묶음 전원 버림은 moves 가 거부 — 제목·줄·버튼 모두 실제로 옮길 장수 기준
+  $('confirmTitle').textContent = !willMove ? '옮길 사진이 없습니다'
+    : blocked ? `${n(willMove)}장을 옮깁니다` : `${n(willMove)}장(${gb(b.bytes)})을 옮깁니다`;
+  const rows = willMove ? [
     ['옮길 곳', `${S?.root ? esc(S.root) + '/' : ''}_삭제예정/`],
     ['함께 옮길 파일', `${n(b.companions)}개 (xmp·라이브 사진 동영상·AAE)`],
-  ];
+  ] : [['바구니', `${n(b.count)}장 모두 아래 이유로 옮기지 않습니다`]];
+  if (blocked && willMove) rows.push(['빠지는 사진', `바구니 ${n(b.count)}장 중 ${n(blocked)}장`]);
   if (b.edited_count) rows.push(['편집본 포함', `${n(b.edited_count)}개`]);
   if (b.named_faces) rows.push(['이름 붙은 얼굴 있는 사진', `${n(b.named_faces)}장`]);
   if (b.info_only_here_count) rows.push(['이 사본에만 인물·위치 정보', `${n(b.info_only_here_count)}장`]);
   if (b.all_members_dropped_groups) rows.push(['묶음 전원 버림', `${n(b.all_members_dropped_groups)}묶음 — 남는 사진이 없어 이 묶음은 옮기지 않습니다`]);
   if (b.protected_skipped) rows.push(['보호돼 빠진 사진', `${n(b.protected_skipped)}장 (★5·xmp 읽기 실패)`]);
   $('confirmRows').innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
-  const willMove = Math.max(0, b.count - (b.group_blocked || 0));   // 묶음 전원 버림은 moves 가 거부
   $('confirmOk').textContent = willMove ? `${n(willMove)}장 옮기기` : '옮길 사진 없음';
   $('confirmOk').disabled = !willMove;
   $('confirmErr').hidden = true;
@@ -684,11 +695,12 @@ function rowStep(dirn) {
   if (best >= 0) select(best);
 }
 document.addEventListener('keydown', (e) => {
-  if (e.isComposing || e.keyCode === 229) return;
+  const t = e.target;
+  // 입력칸 안에서만 한글 조합(isComposing·229)을 존중 — 입력칸 밖 단축키는 e.code(물리 키)로 판정하므로
+  // 한글 자판이 켜져 keyCode 가 229 로 와도 X·S·U·J·K·Space 가 그대로 동작한다.
+  if (t instanceof HTMLElement && (t.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName))) return;
   if (route !== 'cleanup' || e.metaKey || e.ctrlKey || e.altKey) return;
   if ($('confirm').open) return;
-  const t = e.target;
-  if (t instanceof HTMLElement && (t.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName))) return;
   const cell = C.cells[C.sel];
   const k = e.key;
   const code = e.code; // 물리 키 — 한글 자판(ㅌ·ㄴ…)에서도 같은 키

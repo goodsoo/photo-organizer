@@ -470,3 +470,120 @@ def test_xmp_preview_write_undo_via_api(people_srv):
     assert next(x for x in cl.get("/api/history")[1]["xmp"] if x["batch"] == w["batch"])["state"] == "undone"
     assert cl.get("/api/xmp/preview")[1]["photos"] == 8                    # 되돌리면 다시 기록 대상
     assert cl.post("/api/xmp/undo", {"batch": "nope"})[0] == 404
+
+
+# ---------------------------------------------------------------- F4 리뷰 후속
+
+
+@pytest.fixture
+def scanned(rooted, server, client):
+    """분석 없이 스캔만 + 범위 2025. 이유·묶음은 테스트가 직접 넣는다."""
+    assert client.post("/api/scope", {"include": ["2025"]})[0] == 200
+    db = server.app.db
+    scan_into_db(db, str(rooted))
+    ids = {r["rel"]: r["id"] for r in db.conn().execute("SELECT id, rel FROM items")}
+    return db, ids
+
+
+def _reason(db, iid, reason, score, detail="{}"):
+    with db.transaction() as tx:
+        tx.execute("INSERT OR REPLACE INTO reasons(item_id, reason, score, detail) VALUES(?,?,?,?)",
+                   (iid, reason, score, detail))
+
+
+def test_bulk_only_dup_or_sure_screenshot(scanned, client):
+    db, ids = scanned
+    blur, plain, a = ids["2025/misc/blur.jpg"], ids["2025/misc/plain.jpg"], ids["2025/misc/a.jpg"]
+    _reason(db, blur, "blurry", 0.9)
+    _reason(db, plain, "screenshot", config.SCREENSHOT_SURE - 0.1)
+    _reason(db, a, "dup", 1.0)
+    st, r = client.post("/api/decide", {"ids": [blur, plain, a], "state": "drop", "bulk": True})
+    assert st == 200 and r["ids"] == [a] and set(r["skipped"]) == {blur, plain}
+    _reason(db, plain, "screenshot", config.SCREENSHOT_SURE)
+    assert client.post("/api/decide", {"ids": [plain], "state": "drop", "bulk": True})[1]["ids"] == [plain]
+    # 이유가 아예 없는 사진도 일괄 금지, 개별 결정은 됨
+    other = ids["2025/20250301_trip/a.jpg"]
+    assert client.post("/api/decide", {"ids": [other], "state": "drop", "bulk": True})[1]["ids"] == []
+    assert client.post("/api/decide", {"ids": [blur], "state": "drop"})[1]["ids"] == [blur]
+
+
+def test_decide_group_without_best_is_400(scanned, client):
+    db, ids = scanned
+    with db.transaction() as tx:
+        gid = tx.execute("INSERT INTO groups(kind, best) VALUES('dup', NULL)").lastrowid
+        tx.execute("INSERT INTO group_members(group_id, item_id) VALUES(?,?)", (gid, ids["2025/misc/a.jpg"]))
+        tx.execute("INSERT INTO group_members(group_id, item_id) VALUES(?,?)",
+                   (gid, ids["2025/20250301_trip/a.jpg"]))
+    st, e = client.post("/api/decide-group", {"group_id": gid})
+    assert st == 400 and e["error"]["code"] == "no_best"
+    assert db.get_decision(ids["2025/misc/a.jpg"]) == "undecided"
+
+
+def test_all_members_dropped_counts_only_scope(scanned, client, rooted):
+    if client.get("/api/basket")[0] == 503:
+        pytest.skip("moves 없음")
+    db, ids = scanned
+    save(base_image(9), rooted / "2024" / "copy.jpg")
+    scan_into_db(db, str(rooted))
+    ids = {r["rel"]: r["id"] for r in db.conn().execute("SELECT id, rel FROM items")}
+    out = [ids["2024/other.jpg"], ids["2024/copy.jpg"]]                  # 범위 밖 묶음, 전원 버림
+    with db.transaction() as tx:
+        gid = tx.execute("INSERT INTO groups(kind, best) VALUES('dup', ?)", (out[0],)).lastrowid
+        for i in out:
+            tx.execute("INSERT INTO group_members(group_id, item_id) VALUES(?,?)", (gid, i))
+    for i in out:
+        db.set_decision(i, "drop")
+    plain = ids["2025/misc/plain.jpg"]
+    assert client.post("/api/decide", {"ids": [plain], "state": "drop"})[1]["ids"] == [plain]
+    st, bk = client.get("/api/basket")
+    assert st == 200 and bk["count"] == 1
+    assert bk["all_members_dropped_groups"] == 0 and bk["group_blocked"] == 0
+    # 범위를 넓히면 센다
+    assert client.post("/api/scope", {"include": ["2024", "2025"]})[0] == 200
+    bk = client.get("/api/basket")[1]
+    assert bk["all_members_dropped_groups"] == 1 and bk["group_blocked"] == 2
+
+
+def test_bad_content_length_400(server):
+    import socket
+    for bad in ("-1", "abc", "1.5", "+3"):
+        s = socket.create_connection(("127.0.0.1", server.port), timeout=10)
+        s.sendall((f"POST /api/scope HTTP/1.1\r\nHost: 127.0.0.1:{server.port}\r\nX-Token: {server.app.token}\r\n"
+                   f"Content-Length: {bad}\r\nConnection: close\r\n\r\n").encode())
+        data = b""
+        while True:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+        s.close()
+        assert data.startswith(b"HTTP/1.0 400") or data.startswith(b"HTTP/1.1 400"), (bad, data[:80])
+        assert b"bad_length" in data
+
+
+def test_last_root_remembered(tmp_path, root):
+    make_tree(root)
+    sd = tmp_path / "st.nosync"
+    app = App(home=str(tmp_path / "h"), state_dir=sd)
+    assert app.last_root() is None
+    app.set_root(str(root), confirm=True)
+    assert json.loads((sd / config.LAST_ROOT_FILE).read_text("utf-8")) == {"path": os.path.realpath(root)}
+    assert app.state()["last_root"] is None                              # 지금 연 루트면 안 보임
+    app.shutdown()
+    app2 = App(home=str(tmp_path / "h"), state_dir=sd)
+    assert app2.state()["last_root"] == os.path.realpath(root)
+    (sd / config.LAST_ROOT_FILE).write_text(json.dumps({"path": str(tmp_path / "gone")}), "utf-8")
+    assert app2.last_root() is None                                      # 폴더가 없으면(하드 빠짐) 안 보임
+    (sd / config.LAST_ROOT_FILE).write_text("{broken", "utf-8")
+    assert app2.last_root() is None
+
+
+def test_app_js_shortcuts_use_code_outside_inputs():
+    """한글 자판: 입력칸 밖에선 229 로 일찍 끝내지 않고 e.code 로 판정(F4). 정적 검사."""
+    js = (REPO / "phototidy" / "web" / "app.js").read_text("utf-8")
+    start = js.index("document.addEventListener('keydown'")
+    body = js[start:js.index("\n});", start)]
+    assert "keyCode === 229" not in body and "e.isComposing" not in body
+    for code in ("KeyX", "KeyS", "KeyU", "KeyJ", "KeyK", "Space"):
+        assert f"'{code}'" in body
+    assert body.index("INPUT") < body.index("route !== 'cleanup'")

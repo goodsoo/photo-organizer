@@ -12,3 +12,4 @@ _분류안됨/
 .venv.nosync/
 .models.nosync/
 _organizer/
+*.nosync/

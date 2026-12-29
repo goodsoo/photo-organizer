@@ -144,3 +144,9 @@ def db(root):
 
 def listing(root: Path, sub: str) -> list[str]:
     return sorted(os.listdir(root / sub))
+
+
+@pytest.fixture(autouse=True)
+def _isolated_state_dir(tmp_path, monkeypatch):
+    """서버의 '마지막 루트' 기억(F4)이 실제 앱 폴더(.state.nosync)에 테스트 경로를 남기지 않게."""
+    monkeypatch.setenv("PHOTOTIDY_STATE_DIR", str(tmp_path / "state.nosync"))

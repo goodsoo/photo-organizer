@@ -78,9 +78,14 @@ def _iso(ts) -> str | None:
 class App:
     """서버 한 번 실행의 상태: 루트·DB·범위·작업·LOCK."""
 
-    def __init__(self, token: str | None = None, app_root=APP_ROOT, home: str | None = None):
+    def __init__(self, token: str | None = None, app_root=APP_ROOT, home: str | None = None,
+                 state_dir=None):
         self.token = token or secrets.token_urlsafe(24)
         self.app_root = Path(app_root)
+        # 마지막 루트 기억 자리: 워크트리(앱 폴더) .state.nosync/ — 경로만, 개인 데이터 아님(F4).
+        # 테스트는 PHOTOTIDY_STATE_DIR 로 임시 폴더를 준다.
+        self.state_dir = Path(state_dir or os.environ.get("PHOTOTIDY_STATE_DIR")
+                              or self.app_root / config.LAST_ROOT_STATE_DIR)
         self.home = home
         self.port = 0
         self.root: str | None = None
@@ -128,6 +133,7 @@ class App:
                 else:
                     self.lock_held = True
                     db = open_db(real)
+                    self._save_last_root(real)
                     warnings += [{"code": "db", "level": "warn", "text": w} for w in db.warnings]
                     from .meta import find_exiftool
                     if not find_exiftool():
@@ -160,6 +166,33 @@ class App:
             else:
                 self.job = None
             return {"root": self.root, "preflight": self.preflight}
+
+    # ------------------------------------------------------------ 마지막 루트 (F4)
+    def _last_root_file(self) -> Path:
+        return self.state_dir / config.LAST_ROOT_FILE
+
+    def _save_last_root(self, path: str) -> None:
+        try:
+            self.state_dir.mkdir(parents=True, exist_ok=True)
+            f = self._last_root_file()
+            tmp = f.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"path": path}, ensure_ascii=False), "utf-8")
+            os.replace(tmp, f)
+        except OSError:
+            pass                                        # 기억 못 해도 기능엔 지장 없음
+
+    def last_root(self) -> str | None:
+        """지난번에 고른 루트 — 파일이 있고 그 폴더가 지금 있으며(하드 연결) 현재 루트가 아닐 때만."""
+        try:
+            d = json.loads(self._last_root_file().read_text("utf-8"))
+        except (OSError, ValueError):
+            return None
+        path = d.get("path") if isinstance(d, dict) else None
+        if not isinstance(path, str) or not path.startswith("/") or not os.path.isdir(path):
+            return None
+        if self.root is not None and os.path.realpath(path) == os.path.realpath(self.root):
+            return None
+        return path
 
     def _release(self) -> None:
         if self.job:
@@ -231,7 +264,8 @@ class App:
     def state(self) -> dict:
         job = self.job.snapshot() if self.job else {"step": None, "done": 0, "total": 0, "running": False,
                                                     "error": None, "folder": None}
-        return {"root": self.root, "scope": list(self.scope), "preflight": self.preflight, "job": job,
+        return {"root": self.root, "last_root": self.last_root(), "scope": list(self.scope),
+                "preflight": self.preflight, "job": job,
                 "offline": self.offline_reason(), "counts": self.counts(), "model_ready": self.model_ready(),
                 "features": {"moves": load_moves() is not None, "faces": load_faces() is not None}}
 
@@ -361,9 +395,20 @@ class App:
             rows.append(r)
         return rows
 
+    def _bulk_reason_ok(self, iid: int) -> bool:
+        """일괄 버림은 완전중복이거나 확실한 스크린샷(점수 ≥ SCREENSHOT_SURE)만 — 흐림·어두움·비슷한 등은 개별로(F4)."""
+        for x in self.db.conn().execute("SELECT reason, score FROM reasons WHERE item_id=?", (iid,)):
+            if x["reason"] == "dup":
+                return True
+            if x["reason"] == "screenshot" and (x["score"] or 0.0) >= config.SCREENSHOT_SURE:
+                return True
+        return False
+
     def _bulk_blocked(self, r) -> bool:
         c = self.db.conn()
         if candidates.is_protected(r):
+            return True
+        if not self._bulk_reason_ok(r["id"]):
             return True
         for x in c.execute("SELECT detail FROM reasons WHERE item_id=?", (r["id"],)):
             try:
@@ -417,6 +462,8 @@ class App:
             raise ApiError(404, "not_found", "묶음이 없습니다")
         if g["kind"] != "dup":
             raise ApiError(400, "not_dup", "완전중복 묶음만 제안대로 할 수 있습니다")
+        if g["best"] is None:
+            raise ApiError(400, "no_best", "이 묶음엔 남길 대표가 정해지지 않았습니다 — 다시 분석하거나 하나씩 고르세요")
         mem = [r["item_id"] for r in db.conn().execute(
             "SELECT item_id FROM group_members WHERE group_id=? ORDER BY item_id", (gid,))]
         targets = [i for i in mem if i != g["best"]]
@@ -430,7 +477,7 @@ class App:
         db = self.need_db()
         with self.mutex:
             b = mv.basket_summary(db, self.root, self.scope)
-        ng, blocked = all_dropped(db)
+        ng, blocked = all_dropped(db, self.scope_obj())
         b["all_members_dropped_groups"] = ng
         # 묶음 가드(moves)가 거부할 장수 — 확인창 버튼 장수를 실제로 옮길 장수에 맞춘다(추정: 이동 때 다시 판정)
         b["group_blocked"] = len(set(b.get("ids") or []) & blocked)
@@ -639,14 +686,18 @@ def _moved(db) -> set[int]:
     return {r[0] for r in db.conn().execute("SELECT DISTINCT item_id FROM moves WHERE state IN ('intent','done')")}
 
 
-def all_dropped_groups(db) -> int:
+def all_dropped_groups(db, scope: Scope | None = None) -> int:
     """완전중복·연사 묶음 중 구성원 전원이 버림(또는 이미 옮김)인 묶음 수 — 확인창 경고 줄(이동은 moves 가 거부)."""
-    return all_dropped(db)[0]
+    return all_dropped(db, scope)[0]
 
 
-def all_dropped(db) -> tuple[int, set[int]]:
-    """(전원 버림 묶음 수, 그 묶음들에서 아직 안 옮긴 버림 항목 id)."""
+def all_dropped(db, scope: Scope | None = None) -> tuple[int, set[int]]:
+    """(전원 버림 묶음 수, 그 묶음들에서 아직 안 옮긴 버림 항목 id).
+    scope 를 주면 이번 범위 안의 아직 안 옮긴 버림 항목(= 이번 바구니가 옮기려는 것)이 있는 묶음만 센다(F4)."""
     c = db.conn()
+    in_scope = None
+    if scope is not None:
+        in_scope = {r[0] for r in c.execute("SELECT id, rel FROM items WHERE gone=0") if scope.covers_file(r[1])}
     kinds = config.MOVE_GUARD_GROUP_KINDS
     moved = {r[0] for r in c.execute("SELECT DISTINCT item_id FROM moves WHERE state='done'")}
     drop = {r[0] for r in c.execute("SELECT item_id FROM decisions WHERE state='drop'")}
@@ -659,9 +710,10 @@ def all_dropped(db) -> tuple[int, set[int]]:
     blocked: set[int] = set()
     for ids in mem.values():
         live = [i for i in ids if i not in gone]
-        if live and all(i in drop or i in moved for i in live) and any(i in drop and i not in moved for i in live):
+        pending = [i for i in live if i in drop and i not in moved and (in_scope is None or i in in_scope)]
+        if live and all(i in drop or i in moved for i in live) and pending:
             n += 1
-            blocked.update(i for i in live if i in drop and i not in moved)
+            blocked.update(pending)
     return n, blocked
 
 
@@ -789,7 +841,10 @@ def make_handler(app: App):
                 _close_thread_conn(app)
 
         def _body(self) -> dict:
-            n = int(self.headers.get("Content-Length") or 0)
+            raw_len = (self.headers.get("Content-Length") or "0").strip()
+            if not (raw_len.isascii() and raw_len.isdigit()):                   # 음수·비정수·공백 섞임 → 400 (음수면 read(-1) 이 EOF 까지 막힘)
+                raise ApiError(400, "bad_length", "Content-Length 가 올바르지 않습니다")
+            n = int(raw_len)
             if n > MAX_BODY:
                 raise ApiError(413, "too_large", "요청이 너무 큽니다")
             raw = self.rfile.read(n) if n else b""
