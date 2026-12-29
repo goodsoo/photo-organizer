@@ -893,20 +893,22 @@ def _rep_undone(c, batch: str, item_id: int, roles: dict) -> bool:
     return False
 
 
-def _restore_left_companions(db: TidyDB, root: str, keys: set[tuple[str, int]], now: int,
+def _restore_left_companions(db: TidyDB, root: str, keys: dict[tuple[str, int], set[int]], now: int,
                              warnings: list[str]) -> int:
     """F15: 대표만 원위치로 돌아오고(Finder 등) 동반(MOV·xmp)은 휴지 쪽에 남은 묶음 → 동반도 원위치로 되돌린다.
 
     같은 이름이 있으면 묶음 단위 접미사 규칙(_pick_suffix), 이동은 RENAME_EXCL(덮어쓰기 불가).
     실패하면 경고만 — 행은 done 으로 남지만 대표가 원위치라 항목은 숨지 않는다(MOVED_IDS_SQL).
+    F17: keys = {(batch, item_id): 옮겨도 되는 moves 행 id 집합} — 크기 검사를 통과한 행만 옮긴다(묶음 전체 X).
     """
     if not keys:
         return 0
     c = db.conn()
     n = 0
-    for batch, iid in sorted(keys):
+    for (batch, iid), ok_ids in sorted(keys.items()):
         rows = [r for r in c.execute("SELECT id, src, dst FROM moves WHERE batch=? AND item_id=? AND state='done'",
-                                     (batch, iid)).fetchall() if os.path.lexists(_abs(root, r["dst"]))]
+                                     (batch, iid)).fetchall()
+                if r["id"] in ok_ids and os.path.lexists(_abs(root, r["dst"]))]
         if not rows:
             continue
         srcs = [r["src"] for r in rows]
@@ -1216,7 +1218,8 @@ def reconcile(db: TidyDB, root) -> list[dict]:
     mtimes: dict[str, dict] = {}
     hits: list[tuple] = []                                   # (row, restored_to, via, is_rep)
     orphans: list = []
-    stuck: set[tuple[str, int]] = set()                     # F16: 대표는 undone, 동반은 휴지 쪽에 그대로(done)
+    stuck: dict[tuple[str, int], set[int]] = {}             # F16: 대표는 undone, 동반은 휴지 쪽에 그대로(done) — F17: 행 id 단위
+    size_skip: list = []                                     # F17: 크기가 달라 그대로 둔 동반 행
     emptied: dict[str, int] = {}
     for r in rows:
         b = r["batch"]
@@ -1229,8 +1232,11 @@ def reconcile(db: TidyDB, root) -> list[dict]:
             r["item_rel_nfc"] is not None and ckey(r["src"]) == ckey(r["item_rel_nfc"]))
         if os.path.lexists(_abs(root, r["dst"])):
             # F16: 옛 DB·되돌리기 실패(B3)로 대표만 undone 인 묶음 → 동반도 원위치로. 크기가 다르면(F15 A) 건드리지 않음
-            if not is_rep and _rep_undone(c, b, r["item_id"], roles) and _same_size(_abs(root, r["dst"]), sizes.get(r["dst"])):
-                stuck.add((b, r["item_id"]))
+            if not is_rep and _rep_undone(c, b, r["item_id"], roles):
+                if _same_size(_abs(root, r["dst"]), sizes.get(r["dst"])):
+                    stuck.setdefault((b, r["item_id"]), set()).add(r["id"])
+                else:
+                    size_skip.append(r)
             continue
         size = sizes.get(r["dst"])
         mt = mtimes[b].get(r["dst"])
@@ -1280,7 +1286,20 @@ def reconcile(db: TidyDB, root) -> list[dict]:
                     k = _close_left_behind(tx, root, r["item_id"], r["batch"], now, warns)
                     if k:
                         emptied[r["batch"]] = max(0, emptied.get(r["batch"], 0) - k)
-        stuck |= {(r["batch"], r["item_id"]) for r, _, _, is_rep in hits if is_rep}
+        # F17: 방금 대표가 돌아온 묶음 — 휴지 쪽에 남은 동반 done 행도 크기 검사를 통과한 것만
+        for r, _, _, is_rep in hits:
+            if not is_rep:
+                continue
+            b = r["batch"]
+            sizes, _, _ = infos[b]
+            for m in c.execute("SELECT id, item_id, src, dst FROM moves WHERE batch=? AND item_id=? AND state='done'",
+                               (b, r["item_id"])).fetchall():
+                if not os.path.lexists(_abs(root, m["dst"])):
+                    continue
+                if _same_size(_abs(root, m["dst"]), sizes.get(m["dst"])):
+                    stuck.setdefault((b, r["item_id"]), set()).add(m["id"])
+                else:
+                    size_skip.append(m)
         counts: dict[tuple[str, str], int] = {}
         for r, _, via, _ in hits:
             counts[(r["batch"], via)] = counts.get((r["batch"], via), 0) + 1
@@ -1291,6 +1310,13 @@ def reconcile(db: TidyDB, root) -> list[dict]:
             else:
                 out.append({"kind": "restored_detected", "level": "info", "batch": b, "count": n,
                             "message": "휴지 쪽엔 없고 원위치에 같은 크기 파일이 있음, 되돌려진 것으로 보고 미결정으로"})
+    # F17: 대표가 다른(새) 묶음에서 다시 휴지 쪽이면(MOVED_IDS_SQL) 옛 묶음 동반을 원위치로 꺼내지 않는다
+    if stuck or size_skip:
+        moved_now = {x[0] for x in c.execute(MOVED_IDS_SQL)}
+        stuck = {k: v for k, v in stuck.items() if k[1] not in moved_now}
+        size_skip = [m for m in size_skip if m["item_id"] not in moved_now]
+    for m in size_skip:
+        warns.append(f"동반 파일(MOV/xmp)이 아직 {config.TRASH_DIRNAME} 에 있음 — 기록과 크기가 달라 그대로 둠: {m['dst']}")
     _restore_left_companions(db, root, stuck, now, warns)
     for w in warns:
         kind = ("companion_left_behind" if w.startswith("동반 파일이")

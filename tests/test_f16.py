@@ -115,3 +115,48 @@ def test_scan_rejoins_item_whose_rep_was_restored(db, root, monkeypatch):
     os.rename(root / "2025/ev/IMG_1.JPG", root / "2025/ev2/IMG_1.JPG")
     scan_into_db(db, root, ["2025"])
     assert item_id(db, "2025/ev2/IMG_1.JPG") == iid                   # 대표가 원위치였으니 이어 붙임 후보
+
+
+# ================================================================ F17 (G2 F16 후속)
+
+
+# F17-1. 동반 자동 복귀는 행 단위 크기 검사 — 크기 다른 xmp 는 그대로, MOV 만 복귀
+def test_reconcile_restores_only_size_matching_companions(db, root):
+    save(base_image(1), root / "2025/ev/IMG_1.JPG")
+    touch(root / "2025/ev/IMG_1.MOV", b"m" * 300)
+    touch(root / "2025/ev/IMG_1.xmp", b"<x:xmpmeta xmlns:x='adobe:ns:meta/'/>")
+    scan_into_db(db, root, ["2025"])
+    iid = item_id(db, "2025/ev/IMG_1.JPG")
+    st = os.stat(root / "2025/ev/IMG_1.JPG")
+    db.set_decision(iid, "drop", st.st_size, st.st_mtime_ns)
+    r = moves.move_batch(db, root, moves.basket_summary(db, root)["confirm_token"])
+    assert r.moved_files == 3, r.to_dict()
+    trash = moves.trash_root(root)
+    jpg = [p for p in trash.rglob("IMG_1.JPG")][0]
+    mov = [p for p in trash.rglob("IMG_1.MOV")][0]
+    xmp = [p for p in trash.rglob("IMG_1.xmp")][0]
+    xmp.write_bytes(b"changed" * 50)                                   # xmp 만 크기 다름
+    shutil.move(str(jpg), str(root / "2025/ev/IMG_1.JPG"))             # 대표만 Finder 로 복귀
+    out = moves.reconcile(db, root)
+    assert (root / "2025/ev/IMG_1.MOV").exists() and not mov.exists()
+    assert xmp.exists() and not (root / "2025/ev/IMG_1.xmp").exists()
+    rows = dict(db.conn().execute("SELECT src, state FROM moves WHERE item_id=?", (iid,)).fetchall())
+    assert rows == {"2025/ev/IMG_1.JPG": "undone", "2025/ev/IMG_1.MOV": "undone", "2025/ev/IMG_1.xmp": "done"}
+    w = [x for x in out if x["kind"] == "companion_still_in_trash"]
+    assert w and "IMG_1.xmp" in w[0]["message"], out
+
+
+# F17-2. 대표가 새 묶음에서 다시 휴지 쪽이면 옛 묶음 동반을 꺼내지 않는다
+def test_reconcile_skips_old_companion_when_rep_moved_again(db, root, monkeypatch):
+    iid, batch, mov = _stuck(db, root, monkeypatch)
+    st = os.stat(root / "2025/ev/IMG_1.JPG")
+    db.set_decision(iid, "drop", st.st_size, st.st_mtime_ns)
+    r = moves.move_batch(db, root, moves.basket_summary(db, root)["confirm_token"])
+    assert r.batch != batch and r.moved_files >= 1, r.to_dict()
+    assert not (root / "2025/ev/IMG_1.JPG").exists()
+    moves.reconcile(db, root)
+    assert mov.exists() and not (root / "2025/ev/IMG_1.MOV").exists()
+    old = db.conn().execute("SELECT state FROM moves WHERE batch=? AND item_id=? AND src=?",
+                            (batch, iid, "2025/ev/IMG_1.MOV")).fetchone()[0]
+    assert old == "done"
+    assert iid in moves._moved_ids(db.conn())
