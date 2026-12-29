@@ -8,8 +8,10 @@
 - 순서: ① DB intent 커밋 + `_삭제예정/.batches/<batch>.json` 매니페스트(fsync)
         ② 묶음(사진 + 동반 파일) 단위로 목적지 충돌 검사(대소문자 무시·NFC, 디렉터리 목록 비교)
            → 충돌이면 묶음 전체에 같은 접미사 → `renamex_np(RENAME_EXCL)` 로 이동, 실패면 그 묶음을 되돌림
-        ③ done 표시 + F_FULLFSYNC.
-- 되돌리기도 같은 규칙(원위치에 파일 있으면 접미사), 되돌린 항목 결정은 미결정으로.
+        ③ 묶음 목적지 폴더 F_FULLFSYNC → done 커밋.
+- 휴지 폴더는 실제 이동 직전에만 만든다. move/undo/reconcile 은 모듈 잠금으로 직렬화.
+- 되돌리기도 같은 규칙(원위치에 파일 있으면 접미사 + items/companions rel 갱신), 되돌린 항목 결정은 미결정으로.
+  옮기기 전에 매니페스트에 undo intent 기록. 대표 파일이 휴지 쪽에 없는 묶음은 건너뜀(결정 유지).
   DB 없이 매니페스트만으로도 동작(`undo_from_manifest`).
 - 파일은 지우지 않는다(이동만). 덮어쓰기는 RENAME_EXCL 로 구조적으로 불가.
 """
@@ -22,17 +24,31 @@ import hashlib
 import json
 import os
 import secrets
+import sqlite3
+import threading
 import time
 from dataclasses import asdict, dataclass, field
+from functools import wraps
 from pathlib import Path
 
 from . import config
 from .db import TidyDB, fullfsync, fullfsync_dir
-from .scan import Scope, ckey, split_ext
+from .scan import Scope, ckey, nfc, split_ext
 from .xmp import read_xmp
 
 MANIFEST_VERSION = 1
 _KNOWN_EXTS = (config.PHOTO_EXTS | config.VIDEO_EXTS | config.RAW_EXTS | config.SIDECAR_EXTS)
+
+# 이동·되돌리기·reconcile 은 한 번에 하나만(동시 이동이 서로를 keeper 로 보고 묶음 전부를 옮기는 경합 방지).
+_OP_LOCK = threading.Lock()
+
+
+def _serialized(fn):
+    @wraps(fn)
+    def inner(*a, **kw):
+        with _OP_LOCK:
+            return fn(*a, **kw)
+    return inner
 
 
 class MoveRejected(RuntimeError):
@@ -301,6 +317,7 @@ def _bundle_files(db: TidyDB, root, r, live: bool, warnings: list[str] | None = 
     """대표 + 동반 파일 목록 [{rel, role, size}].
 
     DB 의 동반 파일 + (스캔 뒤 xmp 쓰기로 새로 생긴) `<파일명>.xmp` 를 더한다(다른 항목 소유가 아닐 때).
+    `<파일명>.xmp` 는 대표 파일과 RAW 동반 파일(`<RAW파일명>.xmp`) 둘 다 찾는다.
     live=True 면 실제로 있는 파일만(없는 동반 파일은 경고).
     """
     files = [{"rel": r["rel"], "role": "rep", "size": r["size"]}]
@@ -315,23 +332,29 @@ def _bundle_files(db: TidyDB, root, r, live: bool, warnings: list[str] | None = 
             continue
         seen.add(k)
         files.append({"rel": cp["rel"], "role": cp["role"], "size": cp["size"]})
-    folder = os.path.dirname(r["rel"])
-    want = os.path.basename(r["rel"]) + config.XMP_EXT
-    actual = _find_ci(_abs(root, folder) if folder else str(root), want)
-    if actual:
+    bases = [r["rel"]] + [f["rel"] for f in files[1:]
+                          if f["role"] == "raw" or os.path.splitext(f["rel"])[1].lower() in config.RAW_EXTS]
+    for base_rel in bases:
+        folder = os.path.dirname(base_rel)
+        want = os.path.basename(base_rel) + config.XMP_EXT
+        actual = _find_ci(_abs(root, folder) if folder else str(root), want)
+        if not actual:
+            continue
         rel = f"{folder}/{actual}" if folder else actual
-        if ckey(rel) not in seen:
-            folder_like = (ckey(folder) + "/%") if folder else "%"
-            owned = any(ckey(o["rel_nfc"]) == ckey(rel) for o in db.conn().execute(
-                "SELECT rel_nfc FROM companions WHERE item_id<>? AND lower(rel_nfc) LIKE ?",
-                (r["id"], folder_like)))
-            if not owned:
-                try:
-                    sz = os.stat(_abs(root, rel)).st_size
-                except OSError:
-                    sz = None
-                seen.add(ckey(rel))
-                files.append({"rel": rel, "role": "xmp", "size": sz})
+        if ckey(rel) in seen:
+            continue
+        folder_like = (ckey(folder) + "/%") if folder else "%"
+        owned = any(ckey(o["rel_nfc"]) == ckey(rel) for o in db.conn().execute(
+            "SELECT rel_nfc FROM companions WHERE item_id<>? AND lower(rel_nfc) LIKE ?",
+            (r["id"], folder_like)))
+        if owned:
+            continue
+        try:
+            sz = os.stat(_abs(root, rel)).st_size
+        except OSError:
+            sz = None
+        seen.add(ckey(rel))
+        files.append({"rel": rel, "role": "xmp", "size": sz})
     return files
 
 
@@ -501,8 +524,12 @@ def _skip(res: MoveResult, r, reason: str, detail: str = "") -> None:
     res.skipped.append({"item_id": r["id"], "rel": r["rel"], "reason": reason, "detail": detail})
 
 
+@_serialized
 def move_batch(db: TidyDB, root, confirm_token: str) -> MoveResult:
-    """바구니를 `_삭제예정/<rel>` 로 옮긴다. 묶음 전체 거부는 MoveRejected, 항목별 제외는 result.skipped."""
+    """바구니를 `_삭제예정/<rel>` 로 옮긴다. 묶음 전체 거부는 MoveRejected, 항목별 제외는 result.skipped.
+
+    휴지 폴더는 옮길 것이 확정된 뒤(① intent 직전)에만 만든다 — 바구니 열기·토큰 거부·전부 제외 때는 안 만듦.
+    """
     root = str(root)
     c = db.conn()
     rec = db.get_meta(f"basket_token:{confirm_token}") if confirm_token else None
@@ -517,8 +544,7 @@ def move_batch(db: TidyDB, root, confirm_token: str) -> MoveResult:
     res = MoveResult(batch=None)
     root_dev = _dev_of(root)
     troot = trash_root(root)
-    troot.mkdir(exist_ok=True)
-    if _dev_of(str(troot)) != root_dev:
+    if os.path.lexists(troot) and _dev_of(str(troot)) != root_dev:
         raise MoveRejected("volume", f"{config.TRASH_DIRNAME} 가 다른 볼륨에 있습니다")
     try:
         _get_renamex()
@@ -623,6 +649,22 @@ def move_batch(db: TidyDB, root, confirm_token: str) -> MoveResult:
         res.batch = None
         return res
 
+    # --- 휴지 폴더: 실제 이동 직전에 만든다(없었으면) + 볼륨 확인
+    made_troot = False
+    if not os.path.lexists(troot):
+        try:
+            troot.mkdir()
+            made_troot = True
+        except FileExistsError:
+            pass
+    if _dev_of(str(troot)) != root_dev:
+        if made_troot:
+            try:
+                os.rmdir(troot)                            # 빈 폴더만 지워짐
+            except OSError:
+                pass
+        raise MoveRejected("volume", f"{config.TRASH_DIRNAME} 가 다른 볼륨에 있습니다")
+
     # --- ① intent 커밋 + 매니페스트
     now = int(time.time())
     with db.transaction() as tx:
@@ -654,6 +696,9 @@ def move_batch(db: TidyDB, root, confirm_token: str) -> MoveResult:
         pairs = [(f["rel"], f["dst"]) for f in files]
         ok, err, rolled = _move_bundle(root, str(troot), pairs)
         if ok:
+            # done 커밋 전에 목적지 폴더 엔트리를 디스크까지(P5 ③): 커밋된 done 은 파일이 실제로 거기 있다는 뜻
+            for d in sorted({os.path.dirname(os.path.join(str(troot), f["dst"])) for f in files}):
+                fullfsync_dir(d)
             with db.transaction() as tx:
                 tx.executemany("UPDATE moves SET state='done', at=? WHERE id=?",
                                [(int(time.time()), f["row"]) for f in files])
@@ -684,14 +729,51 @@ def move_batch(db: TidyDB, root, confirm_token: str) -> MoveResult:
 
 
 # ---------------------------------------------------------------- 되돌리기
+#
+# 매니페스트 "undo" 기록: {id, at, how(db|manifest), state(intent|done), files:[{dst, src, restored_to}]}.
+# 옮기기 전에 state=intent 로 먼저 남기고(fsync), 끝나면 실제로 옮긴 파일만 state=done 으로 바꾼다.
+# 중간에 죽으면 reconcile / 다음 undo_from_manifest 가 파일 상태로 확정한다(state 없는 옛 기록 = done).
 
 
-def _restore_bundles(root: str, bundles: list[dict], res: UndoResult) -> list[dict]:
-    """bundles = [{item_id, files:[{src, dst, size, row?}]}] (dst 는 루트 기준 `_삭제예정/...`).
+def _entry_done(u: dict) -> bool:
+    return u.get("state", "done") == "done"
 
-    원위치에 같은 이름(대소문자 무시·NFC)이 있으면 묶음 전체에 같은 접미사. 반환 = 되돌린 묶음 기록들.
+
+def _update_manifest_state(man: dict) -> None:
+    restored = {f["dst"] for u in man.get("undo", []) if _entry_done(u) for f in u.get("files", [])}
+    if not restored:
+        return
+    all_dst = {f["dst"] for b in man.get("bundles", []) if b.get("status") == "done" for f in b["files"]}
+    man["state"] = "undone" if all_dst and all_dst <= restored else "partially_undone"
+
+
+def _settle_pending(root: str, man: dict) -> bool:
+    """intent 상태 되돌리기 기록을 파일 상태로 확정: dst 가 없고 restored_to 에 있으면 되돌려진 것. 바뀌면 True."""
+    out, changed = [], False
+    for u in man.get("undo", []):
+        if _entry_done(u):
+            out.append(u)
+            continue
+        changed = True
+        files = [f for f in u.get("files", [])
+                 if not os.path.lexists(_abs(root, f["dst"])) and os.path.lexists(_abs(root, f["restored_to"]))]
+        if files:
+            out.append(dict(u, state="done", files=files, settled=True))
+    if changed:
+        man["undo"] = out
+        _update_manifest_state(man)
+    return changed
+
+
+def _restore_bundles(root: str, bundles: list[dict], res: UndoResult, mpath: Path | None = None,
+                     how: str = "db") -> tuple[list[dict], str | None]:
+    """bundles = [{item_id, files:[{src, dst, size, role?, row?}]}] (dst 는 루트 기준 `_삭제예정/...`).
+
+    - 대표 파일(role=rep)이 휴지 쪽에 없으면(캡틴이 비움·크기 다름) 그 묶음은 건너뛰고 경고(결정 유지).
+    - 원위치에 같은 이름(대소문자 무시·NFC)이 있으면 묶음 전체에 같은 접미사.
+    - 옮기기 전에 매니페스트(mpath)에 intent 기록. 반환 = (되돌린 묶음 기록들, intent 기록 id).
     """
-    done_records = []
+    plans = []
     taken: dict[str, set[str]] = {}
     for b in bundles:
         present, missing = [], []
@@ -708,6 +790,11 @@ def _restore_bundles(root: str, bundles: list[dict], res: UndoResult) -> list[di
             (present if ok else missing).append(f)
         for f in missing:
             res.missing.append({"item_id": b["item_id"], "dst": f["dst"], "src": f["src"]})
+        rep_missing = [f for f in missing if f.get("role") == "rep"]
+        if rep_missing:
+            res.warnings.append(
+                f"대표 파일이 휴지 쪽에 없어 이 묶음은 되돌리지 않음(결정 유지): {rep_missing[0]['dst']}")
+            continue
         if not present:
             continue
         srcs = [f["src"] for f in present]
@@ -716,12 +803,34 @@ def _restore_bundles(root: str, bundles: list[dict], res: UndoResult) -> list[di
         except OSError as e:
             res.failed.append({"item_id": b["item_id"], "error": str(e)})
             continue
-        targets = _reserve(srcs, n, taken)
+        plans.append((b, present, _reserve(srcs, n, taken), n))
+    if not plans:
+        return [], None
+
+    entry_id = None
+    if mpath is not None and mpath.exists():
+        try:
+            man = _read_json(mpath)
+            _settle_pending(root, man)
+            entry_id = secrets.token_hex(4)
+            man.setdefault("undo", []).append({
+                "id": entry_id, "at": int(time.time()), "how": how, "state": "intent",
+                "files": [{"dst": f["dst"], "src": f["src"], "restored_to": t}
+                          for _, present, targets, _ in plans for f, t in zip(present, targets)]})
+            _write_json_atomic(mpath, man)
+        except (OSError, ValueError) as e:
+            entry_id = None
+            res.warnings.append(f"매니페스트에 되돌리기 의도 기록 실패: {e}")
+
+    done_records = []
+    dirs: set[str] = set()
+    for b, present, targets, n in plans:
         pairs = [(f["dst"], t) for f, t in zip(present, targets)]
         ok, err, rolled = _move_bundle(root, root, pairs)
         if not ok:
             res.failed.append({"item_id": b["item_id"], "error": err, "rolled_back": rolled})
             continue
+        dirs.update(os.path.dirname(_abs(root, t)) for t in targets)
         rec = {"item_id": b["item_id"], "suffixed": n is not None,
                "files": [{"dst": f["dst"], "src": f["src"], "restored_to": t} for f, t in zip(present, targets)],
                "rows": [f.get("row") for f in present]}
@@ -729,30 +838,82 @@ def _restore_bundles(root: str, bundles: list[dict], res: UndoResult) -> list[di
         res.restored += 1
         res.restored_files += len(present)
         res.items.append({k: rec[k] for k in ("item_id", "suffixed", "files")})
-    fullfsync_dir(root)
-    return done_records
+    for d in sorted(dirs | {root}):
+        fullfsync_dir(d)
+    return done_records, entry_id
 
 
-def _append_undo(mpath: Path, records: list[dict], how: str) -> None:
+def _finish_undo(mpath: Path, entry_id: str | None, records: list[dict], how: str) -> None:
+    """intent 기록을 실제로 옮긴 파일만 담은 done 기록으로 바꾼다."""
     if not mpath.exists():
         return
     man = _read_json(mpath)
-    man.setdefault("undo", []).append({
-        "at": int(time.time()), "how": how,
-        "files": [f for r in records for f in r["files"]],
-    })
-    restored = {f["dst"] for u in man["undo"] for f in u["files"]}
-    all_dst = {f["dst"] for b in man["bundles"] if b.get("status") == "done" for f in b["files"]}
-    man["state"] = "undone" if all_dst and all_dst <= restored else "partially_undone"
+    undo = [u for u in man.get("undo", []) if entry_id is None or u.get("id") != entry_id]
+    if records:
+        undo.append({"id": entry_id or secrets.token_hex(4), "at": int(time.time()), "how": how, "state": "done",
+                     "files": [f for r in records for f in r["files"]]})
+    man["undo"] = undo
+    _update_manifest_state(man)
     _write_json_atomic(mpath, man)
 
 
+def _apply_restored_rel(tx, item_id: int, files: list[dict], warnings: list[str]) -> None:
+    """접미사를 붙여 되돌린 파일은 items.rel/rel_nfc(대표)·companions.rel/rel_nfc(동반)를 실제 경로로."""
+    for f in files:
+        src, to = f["src"], f["restored_to"]
+        if src == to:
+            continue
+        try:
+            n = tx.execute("UPDATE items SET rel=?, rel_nfc=? WHERE id=? AND rel_nfc=?",
+                           (to, nfc(to), item_id, nfc(src))).rowcount
+            if not n:
+                tx.execute("UPDATE companions SET rel=?, rel_nfc=? WHERE item_id=? AND rel_nfc=?",
+                           (to, nfc(to), item_id, nfc(src)))
+        except sqlite3.IntegrityError as e:
+            warnings.append(f"되돌린 경로를 DB 에 반영하지 못함(다음 스캔 때 맞춰짐): {to} ({e})")
+
+
+def _reset_undecided(tx, item_id: int, now: int) -> None:
+    tx.execute(
+        "INSERT INTO decisions(item_id,state,at,size,mtime) VALUES(?, 'undecided', ?, NULL, NULL) "
+        "ON CONFLICT(item_id) DO UPDATE SET state='undecided', at=excluded.at, size=NULL, mtime=NULL",
+        (item_id, now))
+
+
+def _manifest_file_info(mpath: Path, warnings: list[str] | None = None) -> tuple[dict, dict, dict]:
+    """매니페스트 -> (dst->size, dst->role, dst->[restored_to,...] (되돌리기 기록 전부, intent 포함))."""
+    sizes: dict[str, int | None] = {}
+    roles: dict[str, str] = {}
+    undo: dict[str, list[str]] = {}
+    if not mpath.exists():
+        return sizes, roles, undo
+    try:
+        man = _read_json(mpath)
+    except (OSError, ValueError) as e:
+        if warnings is not None:
+            warnings.append(f"매니페스트를 읽지 못함: {e}")
+        return sizes, roles, undo
+    for b in man.get("bundles", []):
+        for f in b.get("files", []):
+            sizes[f["dst"]] = f.get("size")
+            if f.get("role"):
+                roles[f["dst"]] = f["role"]
+    for u in man.get("undo", []):
+        for f in u.get("files", []):
+            if f.get("restored_to"):
+                undo.setdefault(f["dst"], []).append(f["restored_to"])
+    return sizes, roles, undo
+
+
+@_serialized
 def undo_batch(db: TidyDB, root, batch: str) -> UndoResult:
     """이동 묶음 되돌리기. 되돌린 항목 결정 → 미결정, moves.state → undone."""
     root = str(root)
     res = UndoResult(batch=batch)
     _get_renamex()
-    rows = db.conn().execute("SELECT * FROM moves WHERE batch=? AND state='done' ORDER BY id", (batch,)).fetchall()
+    c = db.conn()
+    rows = c.execute("SELECT m.*, i.rel_nfc AS item_rel_nfc FROM moves m LEFT JOIN items i ON i.id=m.item_id "
+                     "WHERE m.batch=? AND m.state='done' ORDER BY m.id", (batch,)).fetchall()
     if not rows:
         res.warnings.append("되돌릴 이동이 없습니다")
         return res
@@ -761,17 +922,16 @@ def undo_batch(db: TidyDB, root, batch: str) -> UndoResult:
     for r in rows:
         by_item.setdefault(r["item_id"], []).append(r)
     mpath = manifest_path(root, batch)
-    sizes: dict[str, int | None] = {}
-    if mpath.exists():
-        try:
-            for b in _read_json(mpath).get("bundles", []):
-                for f in b["files"]:
-                    sizes[f["dst"]] = f.get("size")
-        except (OSError, ValueError) as e:
-            res.warnings.append(f"매니페스트를 읽지 못함: {e}")
+    sizes, roles, _ = _manifest_file_info(mpath, res.warnings)
     bundles = []
     for iid, rs in by_item.items():
-        files = [{"src": r["src"], "dst": r["dst"], "row": r["id"], "size": sizes.get(r["dst"])} for r in rs]
+        files = []
+        for r in rs:
+            role = roles.get(r["dst"])
+            if role is None:
+                role = "rep" if r["item_rel_nfc"] is not None and ckey(r["src"]) == ckey(r["item_rel_nfc"]) else ""
+            files.append({"src": r["src"], "dst": r["dst"], "row": r["id"], "size": sizes.get(r["dst"]),
+                          "role": role})
         bad = False
         for f in files:
             p = _abs(root, f["dst"])
@@ -781,24 +941,23 @@ def undo_batch(db: TidyDB, root, batch: str) -> UndoResult:
             res.failed.append({"item_id": iid, "error": "다른 볼륨"})
             continue
         bundles.append({"item_id": iid, "files": files})
-    records = _restore_bundles(root, bundles, res)
+    records, entry_id = _restore_bundles(root, bundles, res, mpath, "db")
     now = int(time.time())
     with db.transaction() as tx:
         for rec in records:
             tx.executemany("UPDATE moves SET state='undone', at=? WHERE id=?", [(now, x) for x in rec["rows"]])
-            tx.execute(
-                "INSERT INTO decisions(item_id,state,at,size,mtime) VALUES(?, 'undecided', ?, NULL, NULL) "
-                "ON CONFLICT(item_id) DO UPDATE SET state='undecided', at=excluded.at, size=NULL, mtime=NULL",
-                (rec["item_id"], now))
+            _reset_undecided(tx, rec["item_id"], now)
+            _apply_restored_rel(tx, rec["item_id"], rec["files"], res.warnings)
     db.fullfsync()
-    if records:
+    if records or entry_id:
         try:
-            _append_undo(mpath, records, "db")
+            _finish_undo(mpath, entry_id, records, "db")
         except (OSError, ValueError) as e:
             res.warnings.append(f"매니페스트에 되돌리기 기록 실패: {e}")
     return res
 
 
+@_serialized
 def undo_from_manifest(root, manifest_file) -> UndoResult:
     """DB 없이 매니페스트만으로 되돌리기(`undo-batch` CLI). DB 는 다음 reconcile 이 맞춘다."""
     root = str(root)
@@ -806,7 +965,9 @@ def undo_from_manifest(root, manifest_file) -> UndoResult:
     man = _read_json(mpath)
     res = UndoResult(batch=man.get("batch"))
     _get_renamex()
-    already = {f["dst"] for u in man.get("undo", []) for f in u["files"]}
+    if _settle_pending(root, man):
+        _write_json_atomic(mpath, man)
+    already = {f["dst"] for u in man.get("undo", []) if _entry_done(u) for f in u["files"]}
     bundles = []
     for b in man.get("bundles", []):
         if b.get("status") not in ("done", "intent", "failed"):
@@ -814,51 +975,29 @@ def undo_from_manifest(root, manifest_file) -> UndoResult:
         files = [dict(f) for f in b["files"] if f["dst"] not in already]
         if files:
             bundles.append({"item_id": b["item_id"], "files": files})
-    records = _restore_bundles(root, bundles, res)
-    if records:
-        _append_undo(mpath, records, "manifest")
+    records, entry_id = _restore_bundles(root, bundles, res, mpath, "manifest")
+    if records or entry_id:
+        _finish_undo(mpath, entry_id, records, "manifest")
     return res
 
 
 # ---------------------------------------------------------------- reconcile
 
 
+@_serialized
 def reconcile(db: TidyDB, root) -> list[dict]:
     """시작 때 호출. moves 의 intent/done 를 파일 시스템과 맞춘다(§4 moves reconcile 표).
 
     intent(묶음 단위): src 만 → intent 취소(행 삭제) · dst 만 → done · 일부만 옮겨짐(각 파일이 src 만/dst 만)
                        → 옮겨진 것을 원위치로 되돌리고 취소 · 어느 파일이든 둘 다 있음/둘 다 없음 → 경고(무동작).
-    done: dst 없음 → "캡틴이 비움"(info, 묶음별 개수). 매니페스트에 DB 밖 되돌리기 기록이 있으면 undone 반영.
+    done 인데 dst 없음: 매니페스트 되돌리기 기록 위치(restored_to) 또는 원위치(src)에 같은 크기 파일이 있으면
+                       "되돌려짐/실제로 안 옮겨짐" → undone + 대표면 결정 미결정(접미사 경로면 rel 갱신).
+                       없을 때만 "캡틴이 비움"(info, 묶음별 개수).
     """
     root = str(root)
     out: list[dict] = []
     c = db.conn()
     now = int(time.time())
-
-    # --- 매니페스트로만 되돌린 것 반영
-    for b in [r[0] for r in c.execute("SELECT DISTINCT batch FROM moves WHERE state='done'")]:
-        mp = manifest_path(root, b)
-        if not mp.exists():
-            continue
-        try:
-            man = _read_json(mp)
-        except (OSError, ValueError):
-            continue
-        undone = {f["dst"] for u in man.get("undo", []) if u.get("how") == "manifest" for f in u["files"]}
-        if not undone:
-            continue
-        rows = c.execute("SELECT id, item_id, dst FROM moves WHERE batch=? AND state='done'", (b,)).fetchall()
-        hit = [r for r in rows if r["dst"] in undone and not os.path.lexists(_abs(root, r["dst"]))]
-        if hit:
-            with db.transaction() as tx:
-                for r in hit:
-                    tx.execute("UPDATE moves SET state='undone', at=? WHERE id=?", (now, r["id"]))
-                for iid in {r["item_id"] for r in hit}:
-                    tx.execute("INSERT INTO decisions(item_id,state,at) VALUES(?, 'undecided', ?) "
-                               "ON CONFLICT(item_id) DO UPDATE SET state='undecided', at=excluded.at, "
-                               "size=NULL, mtime=NULL", (iid, now))
-            out.append({"kind": "manifest_undo_applied", "level": "info", "batch": b, "count": len(hit),
-                        "message": "매니페스트로 되돌린 이동을 DB 에 반영"})
 
     # --- intent
     intents = c.execute("SELECT * FROM moves WHERE state='intent' ORDER BY id").fetchall()
@@ -913,11 +1052,65 @@ def reconcile(db: TidyDB, root) -> list[dict]:
                     except OSError:
                         pass
 
-    # --- done 인데 dst 없음 = 캡틴이 비움
+    # --- done 인데 dst 없음: 되돌려졌나(같은 크기 파일이 restored_to·src 에) → 아니면 캡틴이 비움
+    rows = c.execute(
+        "SELECT m.id, m.batch, m.item_id, m.src, m.dst, i.rel_nfc AS item_rel_nfc, i.size AS item_size "
+        "FROM moves m LEFT JOIN items i ON i.id=m.item_id WHERE m.state='done' ORDER BY m.id").fetchall()
+    infos: dict[str, tuple[dict, dict, dict]] = {}
+    hits: list[tuple] = []                                   # (row, restored_to, via, is_rep)
     emptied: dict[str, int] = {}
-    for r in c.execute("SELECT batch, dst FROM moves WHERE state='done'"):
-        if not os.path.lexists(_abs(root, r["dst"])):
-            emptied[r["batch"]] = emptied.get(r["batch"], 0) + 1
+    for r in rows:
+        if os.path.lexists(_abs(root, r["dst"])):
+            continue
+        b = r["batch"]
+        if b not in infos:
+            infos[b] = _manifest_file_info(manifest_path(root, b))
+        sizes, roles, undo = infos[b]
+        role = roles.get(r["dst"])
+        is_rep = (role == "rep") if role else (
+            r["item_rel_nfc"] is not None and ckey(r["src"]) == ckey(r["item_rel_nfc"]))
+        size = sizes.get(r["dst"])
+        if size is None:
+            if is_rep:
+                size = r["item_size"]
+            else:
+                cp = c.execute("SELECT size FROM companions WHERE item_id=? AND rel_nfc=?",
+                               (r["item_id"], nfc(r["src"]))).fetchone()
+                size = cp["size"] if cp is not None else None
+        hit = None
+        if size is not None:
+            for t, via in [(t, "manifest") for t in undo.get(r["dst"], [])] + [(r["src"], "src")]:
+                p = _abs(root, t)
+                try:
+                    if os.path.isfile(p) and os.stat(p).st_size == size:
+                        hit = (t, via)
+                        break
+                except OSError:
+                    continue
+        if hit:
+            hits.append((r, hit[0], hit[1], is_rep))
+        else:
+            emptied[b] = emptied.get(b, 0) + 1
+    if hits:
+        warns: list[str] = []
+        with db.transaction() as tx:
+            for r, to, _, is_rep in hits:
+                tx.execute("UPDATE moves SET state='undone', at=? WHERE id=?", (now, r["id"]))
+                if is_rep:
+                    _reset_undecided(tx, r["item_id"], now)
+                _apply_restored_rel(tx, r["item_id"], [{"src": r["src"], "restored_to": to}], warns)
+        counts: dict[tuple[str, str], int] = {}
+        for r, _, via, _ in hits:
+            counts[(r["batch"], via)] = counts.get((r["batch"], via), 0) + 1
+        for (b, via), n in sorted(counts.items()):
+            if via == "manifest":
+                out.append({"kind": "manifest_undo_applied", "level": "info", "batch": b, "count": n,
+                            "message": "매니페스트에 기록된 되돌리기를 DB 에 반영"})
+            else:
+                out.append({"kind": "restored_detected", "level": "info", "batch": b, "count": n,
+                            "message": "휴지 쪽엔 없고 원위치에 같은 크기 파일이 있음 — 되돌려진 것으로 보고 미결정으로"})
+        for w in warns:
+            out.append({"kind": "rel_update_failed", "level": "warn", "message": w})
     for b, n in sorted(emptied.items()):
         out.append({"kind": "emptied", "level": "info", "batch": b, "count": n,
                     "message": "캡틴이 비움(휴지 쪽에 없음) — 오류 아님"})

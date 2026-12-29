@@ -764,3 +764,201 @@ def test_hfs_integration_case_insensitive_volume(tmp_path):
             db.close()
     finally:
         subprocess.run(["hdiutil", "detach", str(mnt), "-force"], capture_output=True)
+
+
+# ---------------------------------------------------------------- 리뷰 후속 (F3)
+
+
+def test_dst_dir_fullfsynced_before_done_commit(root, db, monkeypatch):
+    img(root, "2025/sub/a.jpg")
+    (root / "2025/sub/a.jpg.xmp").write_text(XMP_EMPTY, "utf-8")
+    scan(db, root)
+    i = drop(db, root, "2025/sub/a.jpg")
+    b = moves.basket_summary(db, root)
+    seen = []
+    real = moves.fullfsync_dir
+
+    def spy(p):
+        seen.append((os.path.realpath(str(p)), tuple(move_states(db, i))))
+        return real(p)
+
+    monkeypatch.setattr(moves, "fullfsync_dir", spy)
+    res = moves.move_batch(db, root, b["confirm_token"])
+    assert res.moved == 1
+    dst_dir = os.path.realpath(str(root / T / "2025/sub"))
+    states = [s for p, s in seen if p == dst_dir]
+    assert states and set(states[0]) == {"intent"}              # done 커밋 전에 목적지 폴더 fsync
+
+
+def test_reconcile_done_dst_missing_but_src_same_size_is_undone(root, db):
+    img(root, "a.jpg")
+    scan(db, root)
+    i = drop(db, root, "a.jpg")
+    res = go(db, root)[1]
+    os.rename(root / T / "a.jpg", root / "a.jpg")               # 실제로는 안 옮겨짐/누가 되돌림
+    out = moves.reconcile(db, root)
+    assert [(o["kind"], o["batch"], o["count"]) for o in out] == [("restored_detected", res.batch, 1)]
+    assert set(move_states(db, i)) == {"undone"}
+    assert db.get_decision(i) == "undecided"
+    assert moves.reconcile(db, root) == []
+
+
+def test_reconcile_done_src_different_size_is_emptied(root, db, tmp_path):
+    img(root, "a.jpg")
+    scan(db, root)
+    i = drop(db, root, "a.jpg")
+    go(db, root)
+    os.rename(root / T / "a.jpg", tmp_path / "gone.jpg")
+    touch(root / "a.jpg", b"another file")                      # 같은 이름, 다른 크기
+    out = moves.reconcile(db, root)
+    assert [o["kind"] for o in out] == ["emptied"]
+    assert set(move_states(db, i)) == {"done"} and db.get_decision(i) == "drop"
+
+
+def test_undo_crash_after_rename_reconciled_with_suffix(root, db, monkeypatch):
+    img(root, "2025/IMG_1.JPG")
+    (root / "2025/IMG_1.JPG.xmp").write_text(XMP_EMPTY, "utf-8")
+    scan(db, root)
+    i = drop(db, root, "2025/IMG_1.JPG")
+    res = go(db, root)[1]
+    touch(root / "2025" / "IMG_1.JPG", b"new one")              # 원위치 점유 → 접미사로 되돌림
+
+    def boom(*a, **k):
+        raise Crash()
+
+    monkeypatch.setattr(moves, "_reset_undecided", boom)        # 파일은 옮겼는데 DB 반영 전에 죽음
+    with pytest.raises(Crash):
+        moves.undo_batch(db, root, res.batch)
+    monkeypatch.undo()
+    assert (root / "2025" / "IMG_1 (tidy-2).JPG").exists()
+    assert set(move_states(db, i)) == {"done"}
+    man = json.loads(Path(res.manifest).read_text("utf-8"))
+    assert [u["state"] for u in man["undo"]] == ["intent"]
+    out = moves.reconcile(db, root)
+    assert [(o["kind"], o["count"]) for o in out] == [("manifest_undo_applied", 2)]
+    assert set(move_states(db, i)) == {"undone"} and db.get_decision(i) == "undecided"
+    r = db.conn().execute("SELECT rel, rel_nfc FROM items WHERE id=?", (i,)).fetchone()
+    assert r["rel"] == "2025/IMG_1 (tidy-2).JPG" and r["rel_nfc"] == "2025/IMG_1 (tidy-2).JPG"
+    # 매니페스트만으로 다시 되돌려도 이미 된 것은 건드리지 않음(intent 기록 확정)
+    u = moves.undo_from_manifest(root, res.manifest)
+    assert u.restored == 0
+    man = json.loads(Path(res.manifest).read_text("utf-8"))
+    assert all(x["state"] == "done" for x in man["undo"]) and man["state"] == "undone"
+
+
+def test_undo_suffixed_updates_item_and_companion_rel(root, db):
+    img(root, "2025/IMG_1.JPG")
+    touch(root / "2025/IMG_1.AAE", b"<plist/>")
+    scan(db, root)
+    i = drop(db, root, "2025/IMG_1.JPG")
+    assert [r["rel"] for r in moves._companions(db, i)] == ["2025/IMG_1.AAE"]
+    res = go(db, root)[1]
+    touch(root / "2025" / "img_1.jpg", b"new one")
+    touch(root / "2025" / "IMG_1.AAE", b"other aae")
+    u = moves.undo_batch(db, root, res.batch)
+    assert u.restored == 1 and u.items[0]["suffixed"]
+    r = db.conn().execute("SELECT rel, rel_nfc FROM items WHERE id=?", (i,)).fetchone()
+    assert r["rel"] == "2025/IMG_1 (tidy-2).JPG" and (root / r["rel"]).exists()
+    comp = [x["rel"] for x in moves._companions(db, i)]
+    assert comp == ["2025/IMG_1 (tidy-2).AAE"] and (root / comp[0]).exists()
+    # 다시 버림 → 옮기기도 새 경로로 동작
+    drop(db, root, "2025/IMG_1 (tidy-2).JPG")
+    res2 = go(db, root)[1]
+    assert res2.moved == 1 and res2.moved_files == 2
+
+
+def test_undo_rep_emptied_skips_whole_bundle(root, db, tmp_path):
+    img(root, "a.jpg")
+    (root / "a.jpg.xmp").write_text(XMP_EMPTY, "utf-8")
+    scan(db, root)
+    i = drop(db, root, "a.jpg")
+    res = go(db, root)[1]
+    os.rename(root / T / "a.jpg", tmp_path / "emptied.jpg")     # 대표만 비워짐
+    u = moves.undo_batch(db, root, res.batch)
+    assert u.restored == 0 and any("대표 파일" in w for w in u.warnings)
+    assert (root / T / "a.jpg.xmp").exists() and not (root / "a.jpg.xmp").exists()
+    assert db.get_decision(i) == "drop" and set(move_states(db, i)) == {"done"}
+    u2 = moves.undo_from_manifest(root, res.manifest)
+    assert u2.restored == 0 and (root / T / "a.jpg.xmp").exists()
+
+
+def test_raw_companion_sidecar_after_scan_moves_too(root, db):
+    img(root, "2025/a.jpg")
+    touch(root / "2025/a.DNG", b"raw")
+    scan(db, root)
+    i = drop(db, root, "2025/a.jpg")
+    assert [r["role"] for r in moves._companions(db, i)] == ["raw"]
+    (root / "2025/a.DNG.xmp").write_text(XMP_EMPTY, "utf-8")    # 스캔 뒤 RAW 에 xmp 가 생김
+    (root / "2025/a.jpg.xmp").write_text(XMP_EMPTY, "utf-8")
+    _, res = go(db, root)
+    assert res.moved == 1 and res.moved_files == 4
+    assert names(root / T / "2025") == ["a.DNG", "a.DNG.xmp", "a.jpg", "a.jpg.xmp"]
+    assert not os.listdir(root / "2025")
+
+
+def test_trash_dir_not_created_until_real_move(root, db, tmp_path):
+    img(root, "a.jpg")
+    scan(db, root)
+    drop(db, root, "a.jpg")
+    b = moves.basket_summary(db, root)
+    assert not (root / T).exists()                              # 바구니 열기
+    with pytest.raises(moves.MoveRejected):
+        moves.move_batch(db, root, "nope")
+    assert not (root / T).exists()                              # 토큰 거부
+    os.rename(root / "a.jpg", tmp_path / "away.jpg")
+    res = moves.move_batch(db, root, b["confirm_token"])
+    assert res.moved == 0 and not (root / T).exists()           # 전부 제외
+    os.rename(tmp_path / "away.jpg", root / "a.jpg")
+    res = go(db, root)[1]
+    assert res.moved == 1 and (root / T / "a.jpg").exists()
+
+
+def test_trash_on_other_volume_rejected_after_create_leaves_no_dir(root, db, monkeypatch):
+    img(root, "a.jpg")
+    scan(db, root)
+    drop(db, root, "a.jpg")
+    b = moves.basket_summary(db, root)
+    real = moves._dev_of
+    monkeypatch.setattr(moves, "_dev_of", lambda p: 999 if T in str(p) else real(p))
+    with pytest.raises(moves.MoveRejected) as e:
+        moves.move_batch(db, root, b["confirm_token"])
+    assert e.value.code == "volume" and not (root / T).exists()
+    assert db.conn().execute("SELECT COUNT(*) FROM moves").fetchone()[0] == 0
+
+
+def test_concurrent_moves_serialized_dup_group_guard(root, db, monkeypatch):
+    """서로 다른 범위의 바구니 두 개가 동시에 완전중복 묶음 양쪽을 옮기려 하면 하나만 옮겨진다."""
+    import threading
+    img(root, "x/a.jpg")
+    (root / "y").mkdir()
+    shutil.copy2(root / "x/a.jpg", root / "y/a.jpg")
+    scan(db, root)
+    ia, ib = drop(db, root, "x/a.jpg"), drop(db, root, "y/a.jpg")
+    group(db, "dup", [ia, ib])
+    tx = moves.basket_summary(db, root, ["x"])["confirm_token"]
+    ty = moves.basket_summary(db, root, ["y"])["confirm_token"]
+    real = moves._pick_suffix                                   # 가드 통과 뒤 · intent 기록 전
+    gate = threading.Event()
+
+    def slow(*a, **k):
+        gate.set()
+        import time as _t
+        _t.sleep(0.3)                                           # 잠금이 없으면 이 사이 다른 쪽이 가드를 통과
+        return real(*a, **k)
+
+    monkeypatch.setattr(moves, "_pick_suffix", slow)
+    results = {}
+
+    def run(name, tok):
+        results[name] = moves.move_batch(db, root, tok)
+
+    t1 = threading.Thread(target=run, args=("x", tx))
+    t1.start()
+    gate.wait(5)
+    t2 = threading.Thread(target=run, args=("y", ty))
+    t2.start()
+    t1.join(10)
+    t2.join(10)
+    assert results["x"].moved == 1
+    assert results["y"].moved == 0 and reasons(results["y"]) == {ib: "group_all_dropped"}
+    assert (root / "y/a.jpg").exists()
