@@ -74,7 +74,8 @@ def folder_is_albums(folder: str) -> bool:
 
 def rep_rank_key(m: dict):
     """작을수록 대표. m: rating, has_info, live, folder, ncomp, mtime, rel_nfc."""
-    return (0 if m["rating"] == config.PROTECT_RATING else 1,
+    rating = m["rating"] or 0
+    return (0 if rating == config.PROTECT_RATING else (1 if rating > 0 else 2),     # ★5 > 별점 있음 > 나머지
             0 if (m["has_info"] or m["live"]) else 1,
             0 if folder_is_clean(m["folder"]) else 1,
             -m["ncomp"],
@@ -86,9 +87,12 @@ def rep_rank_key(m: dict):
 # ---------------------------------------------------------------- "확실" 판정
 
 
-def sure_from(reason: str, score: float | None, detail: dict, named_face: bool = False) -> bool:
+def sure_from(reason: str, score: float | None, detail: dict, named_face: bool = False,
+              rating: int | None = None) -> bool:
     """일괄 허용(확실) 판정 — 완전중복 전부, 스크린샷 라벨 ≥ 0.8 만. 흐림·어두움·비슷한·연사는 아님.
-    이름 붙은 얼굴/xmp 정보가 있는 사진은 어떤 이유든 아님."""
+    이름 붙은 얼굴/xmp 정보가 있는 사진, 별점 1~4 가 있는 사진은 어떤 이유든 아님(no_bulk)."""
+    if rating and 0 < rating < config.PROTECT_RATING:
+        return False
     if reason == "dup":
         base = True
     elif reason == "screenshot":
@@ -109,7 +113,9 @@ def has_named_face(db, item_id: int) -> bool:
 
 
 def is_sure(db, item_id: int, reason: str, score: float | None, detail: dict) -> bool:
-    return sure_from(reason, score, detail, named_face=(reason in ("dup", "screenshot") and has_named_face(db, item_id)))
+    row = db.conn().execute("SELECT rating FROM items WHERE id=?", (item_id,)).fetchone()
+    return sure_from(reason, score, detail, rating=row["rating"] if row else None,
+                     named_face=(reason in ("dup", "screenshot") and has_named_face(db, item_id)))
 
 
 # ---------------------------------------------------------------- 이유 계산 (항목 단위)
@@ -231,7 +237,8 @@ def rebuild_groups_and_reasons(db, scope=None, root=None,
             continue
         pool.append({"id": r["id"], "folder": r["folder"], "rel": r["rel"], "burst_id": r["burst_id"],
                      "taken": taken_naive(r["taken_at"]), "dhash": r["dhash"] if r["q_done"] else None,
-                     "face_q": r["face_q"], "blur": r["blur"], "bright": r["bright"]})
+                     "face_q": r["face_q"], "blur": r["blur"], "bright": r["bright"],
+                     "has_info": bool(r["live"]) or (bool(r["has_xmp"]) and info_of(r["id"])["any"])})
     bgs = quality.burst_groups(pool)
     in_burst = {i for g in bgs for i in g["members"]}
     sgs = quality.similar_groups(pool, exclude=in_burst)
@@ -337,54 +344,93 @@ def _reason_dict(db, item_id, reason, score, detail) -> dict:
             "sure": is_sure(db, item_id, reason, score, detail)}
 
 
+_SURE_SQL = """(CASE
+  WHEN i.rating BETWEEN 1 AND %(prot)d - 1 THEN 0
+  WHEN r.reason='dup' OR (r.reason='screenshot' AND COALESCE(r.score,0) >= %(shot)r) THEN
+    (CASE WHEN json_valid(r.detail) AND (COALESCE(json_extract(r.detail,'$.info'),0) <> 0
+                                         OR COALESCE(json_extract(r.detail,'$.named'),0) <> 0
+                                         OR COALESCE(json_extract(r.detail,'$.info_only_here'),0) <> 0) THEN 0
+          WHEN r.reason IN ('dup','screenshot') AND EXISTS (SELECT 1 FROM faces f WHERE f.item_id=i.id
+               AND f.person_id IS NOT NULL AND f.state!='rejected') THEN 0
+          ELSE 1 END)
+  ELSE 0 END)""" % {"prot": config.PROTECT_RATING, "shot": config.SCREENSHOT_SURE}
+
+# 범위 안(scope)·삭제 안 됨·이동 안 됨 이유 행 + sure 계산 (한 번의 쿼리용 조각)
+_RS_SQL = ("SELECT r.item_id AS item_id, r.reason AS reason, COALESCE(r.score,0.0) AS score, i.rel AS rel, "
+           + _SURE_SQL + " AS sure FROM reasons r JOIN items i ON i.id=r.item_id "
+           "WHERE i.gone=0 AND i.id NOT IN (SELECT item_id FROM moves WHERE state='done') AND tidy_in_scope(i.folder)")
+
+
+def _bind_scope(db, sc: Scope) -> None:
+    """SQL 에서 폴더가 범위 안인지 판정하는 함수 tidy_in_scope 를 연결에 등록(폴더별 캐시)."""
+    cache: dict[str, int] = {}
+
+    def f(folder):
+        v = cache.get(folder)
+        if v is None:
+            v = cache[folder] = int(sc.covers_file((folder + "/x") if folder else "x"))
+        return v
+    db.conn().create_function("tidy_in_scope", 1, f)
+
+
+def _filter_sql(reason, sure) -> tuple[str, list]:
+    w, a = [], []
+    if reason is not None:
+        w.append("reason=?")
+        a.append(reason)
+    if sure:
+        w.append("sure=1")
+    return (" WHERE " + " AND ".join(w)) if w else "", a
+
+
 def list_candidates(db, scope=None, reason: str | None = None, page: int = 1, sure: bool = False,
                     page_size: int = config.CANDIDATE_PAGE) -> dict:
     """후보 목록: 이번 세션 범위(scope)의 행만, 이유별·점수 내림차순·페이지 60. 결정 상태 포함.
+    SQL 로 필터·정렬·LIMIT/OFFSET (수만 장에서도 페이지 1회 조회가 빠르게).
     -> {reasons:[{reason,count}], page, pages, total, score_range:[min,max]|None, items:[{id, thumb, rel, size,
         reasons:[{reason,score,detail,sure}], score, decision, protected, group_id}]}"""
-    sc = _scope(scope)
-    q = ("SELECT r.item_id, r.reason, r.score, r.detail, i.rel, i.size, i.rating, i.xmp_ok, "
-         "COALESCE(d.state,'undecided') AS ds FROM reasons r JOIN items i ON i.id=r.item_id "
-         "LEFT JOIN decisions d ON d.item_id=i.id WHERE i.gone=0 AND NOT EXISTS "
-         "(SELECT 1 FROM moves mv WHERE mv.item_id=i.id AND mv.state='done')")
-    per: dict[int, dict] = {}
-    for r in db.conn().execute(q):
-        if not sc.covers_file(r["rel"]):
-            continue
-        det = _parse(r["detail"])
-        e = per.setdefault(r["item_id"], {"id": r["item_id"], "rel": r["rel"], "size": r["size"],
-                                          "decision": r["ds"], "protected": is_protected(r), "reasons": []})
-        e["reasons"].append(_reason_dict(db, r["item_id"], r["reason"], r["score"], det))
-    counts: dict[str, int] = {}
-    for e in per.values():
-        for rs in e["reasons"]:
-            if sure and not rs["sure"]:
-                continue
-            counts[rs["reason"]] = counts.get(rs["reason"], 0) + 1
-    items = []
-    for e in per.values():
-        use = [rs for rs in e["reasons"] if (reason is None or rs["reason"] == reason) and (not sure or rs["sure"])]
-        if not use:
-            continue
-        e = dict(e)
-        e["score"] = max(rs["score"] or 0.0 for rs in use)
-        pick = {rs["reason"]: rs for rs in e["reasons"]}
-        gid = None
-        for k in ([reason] if reason else []) + ["dup", "burst", "similar"]:
-            if k in pick and pick[k]["detail"].get("g"):
-                gid = pick[k]["detail"]["g"]
-                break
-        e["group_id"] = gid
-        e["thumb"] = f"/thumb/{e['id']}?s=1024"
-        items.append(e)
-    items.sort(key=lambda e: (-e["score"], e["rel"]))
-    total = len(items)
+    _bind_scope(db, _scope(scope))
+    c = db.conn()
+    rs = _RS_SQL
+    cnt_where = " WHERE sure=1" if sure else ""
+    counts = {r["reason"]: r["n"] for r in c.execute(
+        f"SELECT reason, COUNT(*) AS n FROM ({rs}){cnt_where} GROUP BY reason")}
+    where, args = _filter_sql(reason, sure)
+    total = c.execute(f"SELECT COUNT(DISTINCT item_id) FROM ({rs}){where}", args).fetchone()[0]
     pages = max(1, -(-total // page_size))
     page = max(1, min(page, pages))
-    chunk = items[(page - 1) * page_size: page * page_size]
-    sr = [min(e["score"] for e in chunk), max(e["score"] for e in chunk)] if chunk else None
+    top = c.execute(f"SELECT item_id, MAX(score) AS sc, rel FROM ({rs}){where} GROUP BY item_id "
+                    "ORDER BY sc DESC, rel LIMIT ? OFFSET ?", args + [page_size, (page - 1) * page_size]).fetchall()
+    items = []
+    if top:
+        ids = [t["item_id"] for t in top]
+        ph = ",".join("?" * len(ids))
+        info = {r["id"]: r for r in c.execute(
+            f"SELECT i.id, i.rel, i.size, i.rating, i.xmp_ok, COALESCE(d.state,'undecided') AS ds "
+            f"FROM items i LEFT JOIN decisions d ON d.item_id=i.id WHERE i.id IN ({ph})", ids)}
+        per: dict[int, list[dict]] = {i: [] for i in ids}
+        for r in c.execute(
+                f"SELECT r.item_id AS item_id, r.reason AS reason, r.score AS score, r.detail AS detail, "
+                f"{_SURE_SQL} AS sure FROM reasons r JOIN items i ON i.id=r.item_id "
+                f"WHERE r.item_id IN ({ph})", ids):
+            per[r["item_id"]].append({"reason": r["reason"], "score": r["score"], "detail": _parse(r["detail"]),
+                                      "sure": bool(r["sure"])})
+        for t in top:
+            iid = t["item_id"]
+            row = info[iid]
+            rl = per[iid]
+            pick = {x["reason"]: x for x in rl}
+            gid = None
+            for k in ([reason] if reason else []) + ["dup", "burst", "similar"]:
+                if k in pick and pick[k]["detail"].get("g"):
+                    gid = pick[k]["detail"]["g"]
+                    break
+            items.append({"id": iid, "rel": row["rel"], "size": row["size"], "decision": row["ds"],
+                          "protected": is_protected(row), "reasons": rl, "score": t["sc"], "group_id": gid,
+                          "thumb": f"/thumb/{iid}?s=1024"})
+    sr = [min(e["score"] for e in items), max(e["score"] for e in items)] if items else None
     return {"reasons": [{"reason": k, "count": counts[k]} for k in config.CANDIDATE_REASONS if k in counts],
-            "page": page, "pages": pages, "total": total, "score_range": sr, "items": chunk}
+            "page": page, "pages": pages, "total": total, "score_range": sr, "items": items}
 
 
 def get_group(db, group_id: int, scope=None) -> dict | None:
@@ -407,16 +453,10 @@ def get_group(db, group_id: int, scope=None) -> dict | None:
 
 
 def count_candidates(db, scope=None) -> dict:
-    res = list_candidates(db, scope, page=1)
-    drop = sum(1 for e in _all_items(db, scope) if e["decision"] == "drop")
-    return {"candidates": res["total"], "decided_drop": drop}
-
-
-def _all_items(db, scope):
-    out, page = [], 1
-    while True:
-        res = list_candidates(db, scope, page=page)
-        out.extend(res["items"])
-        if page >= res["pages"]:
-            return out
-        page += 1
+    _bind_scope(db, _scope(scope))
+    c = db.conn()
+    total, drop = c.execute(
+        f"SELECT COUNT(*), COALESCE(SUM(ds='drop'),0) FROM (SELECT DISTINCT x.item_id, "
+        f"COALESCE(d.state,'undecided') AS ds FROM ({_RS_SQL}) x LEFT JOIN decisions d ON d.item_id=x.item_id)"
+    ).fetchone()
+    return {"candidates": total, "decided_drop": drop}

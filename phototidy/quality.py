@@ -210,7 +210,9 @@ def best_score(face_q, blur, bright) -> float:
 
 
 def _pick_best(members: list[dict]) -> int:
-    return max(members, key=lambda m: (best_score(m.get("face_q"), m.get("blur"), m.get("bright")),
+    """정보 보유(xmp 인물·GPS·키워드 / 라이브: has_info) 사진 우선, 그다음 품질 점수, 동점은 작은 id."""
+    return max(members, key=lambda m: (bool(m.get("has_info")),
+                                       best_score(m.get("face_q"), m.get("blur"), m.get("bright")),
                                        -m["id"]))["id"]
 
 

@@ -211,3 +211,59 @@ def test_steps_skip_on_rerun(db, root):
     ids = [r["id"] for r in db.conn().execute("SELECT id FROM items")]
     out = candidates.analyze_items(db, root, ids, workers=1, use_vision=False)
     assert out["meta"]["done"] == 0 and out["thumbs"]["done"] == 0 and out["quality"]["done"] == 0
+
+
+# ---------------------------------------------------------------- F2: 별점·성능
+
+
+def test_rep_rank_rating_beats_info():
+    base = {"has_info": False, "live": False, "folder": "2025/x", "ncomp": 0, "mtime": 1, "rel_nfc": "a"}
+    five = dict(base, rating=5)
+    rated = dict(base, rating=3)
+    info = dict(base, rating=None, has_info=True)
+    plain = dict(base, rating=0)
+    ordered = sorted([plain, info, rated, five], key=candidates.rep_rank_key)
+    assert ordered == [five, rated, info, plain]
+
+
+def test_rating_1_to_4_not_sure():
+    assert candidates.sure_from("dup", 1.0, {}) is True
+    assert candidates.sure_from("dup", 1.0, {}, rating=3) is False
+    assert candidates.sure_from("screenshot", 0.95, {}, rating=1) is False
+    assert candidates.sure_from("dup", 1.0, {}, rating=None) is True
+
+
+def test_rated_item_not_sure_in_list(db, root):
+    put_same(root, ["2025/20250301_trip/a.jpg", "2025/misc/a.jpg", "2025/misc2/a.jpg"])
+    pipeline(db, root, SCOPE)
+    iid = item_id(db, "2025/misc/a.jpg")
+    with db.transaction() as c:
+        c.execute("UPDATE items SET rating=3 WHERE id=?", (iid,))
+    res = candidates.list_candidates(db, SCOPE, reason="dup", sure=True)
+    assert res["total"] == 1 and res["items"][0]["id"] != iid
+    allr = candidates.list_candidates(db, SCOPE, reason="dup")
+    flags = {e["id"]: e["reasons"][0]["sure"] for e in allr["items"]}
+    assert flags[iid] is False and list(flags.values()).count(True) == 1
+
+
+def test_list_candidates_fast_on_20k(db):
+    import time
+    n = 20000
+    with db.transaction() as c:
+        c.executemany("INSERT INTO items(id,rel,rel_nfc,folder,size,mtime,ext,kind,first_seen,last_seen,rating) "
+                      "VALUES(?,?,?,?,?,?,'.jpg','photo',0,0,?)",
+                      [(i, f"2025/f{i % 50}/{i}.jpg", f"2025/f{i % 50}/{i}.jpg", f"2025/f{i % 50}", 1000, 1,
+                        (i % 7 == 0) and 2 or None) for i in range(1, n + 1)])
+        c.executemany("INSERT INTO reasons(item_id,reason,score,detail) VALUES(?,?,?,?)",
+                      [(i, "dup" if i % 2 else "blurry", (i % 997) / 997, json.dumps({"g": i})) for i in range(1, n + 1)])
+        c.executemany("INSERT INTO faces(item_id,source,state,person_id) VALUES(?,'xmp','confirmed',NULL)",
+                      [(i,) for i in range(1, n + 1, 3)])
+    t = time.perf_counter()
+    res = candidates.list_candidates(db, ["2025"], page=3)
+    dt = time.perf_counter() - t
+    print(f"list_candidates 20k page: {dt:.3f}s")
+    assert res["total"] == n and len(res["items"]) == config.CANDIDATE_PAGE and dt < 1.0
+    t = time.perf_counter()
+    cnt = candidates.count_candidates(db, ["2025"])
+    assert cnt == {"candidates": n, "decided_drop": 0} and time.perf_counter() - t < 1.0
+    assert candidates.list_candidates(db, ["2025"], sure=True)["total"] > 0

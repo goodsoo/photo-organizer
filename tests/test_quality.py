@@ -147,3 +147,10 @@ def test_apple_vision_returns_fields(tmp_path):
         pytest.skip("Vision 호출 실패 환경")
     assert set(v) >= {"labels", "screenshot_score", "is_utility", "aesthetics", "face_q"}
     assert v["labels"]
+
+
+def test_best_prefers_info_then_quality():
+    sharp = {"id": 1, "face_q": 0.9, "blur": 500.0, "bright": 120.0}
+    info = {"id": 2, "face_q": 0.0, "blur": 5.0, "bright": 120.0, "has_info": True}
+    assert quality._pick_best([sharp, info]) == 2
+    assert quality._pick_best([sharp, dict(info, has_info=False)]) == 1
