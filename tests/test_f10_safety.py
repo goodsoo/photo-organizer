@@ -158,8 +158,8 @@ def app(tmp_path, root):
     a.shutdown()
 
 
-def test_bulk_blocked_for_raw_or_edit_copy(app, root):
-    # 대표·후보 둘 다 RAW 동반이면 info_only_here 는 없다 — 그래도 일괄·제안대로에선 빠져야 한다
+def test_bulk_allowed_when_both_raw_blocked_when_one_raw(app, root):
+    # F13: 대표·후보 둘 다 RAW 동반이면 잃는 게 없어 일괄·제안대로 가능, 후보에만 RAW 면 제외
     put_same(root, ["2025/20250301_trip/a.jpg", "2025/misc/a.jpg"])
     touch(root / "2025/20250301_trip/a.dng", b"raw1")
     touch(root / "2025/misc/a.dng", b"raw2")
@@ -170,13 +170,9 @@ def test_bulk_blocked_for_raw_or_edit_copy(app, root):
     cand = item_id(db, "2025/misc/a.jpg")
     det = json.loads(reasons_of(db, "2025/misc/a.jpg")["dup"]["detail"])
     assert not det.get("info_only_here")
+    assert not app._no_bulk(cand, det, "dup")
     gid = db.conn().execute("SELECT id FROM groups WHERE kind='dup'").fetchone()["id"]
-    r = app.decide_group(gid)
-    assert r["ids"] == [] and r["skipped"] == [cand]
-    r = app.decide([cand], "drop", bulk=True)
-    assert r["ids"] == [] and r["skipped"] == [cand]
-    assert app._no_bulk(cand, det)
-    assert app.decide([cand], "drop")["ids"] == [cand]                 # 하나씩은 된다
+    assert app.decide_group(gid)["ids"] == [cand]
 
 
 def test_basket_raw_count_and_only_here(db, root):

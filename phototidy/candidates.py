@@ -121,8 +121,10 @@ def has_named_face(db, item_id: int) -> bool:
 
 def is_sure(db, item_id: int, reason: str, score: float | None, detail: dict) -> bool:
     row = db.conn().execute("SELECT rating FROM items WHERE id=?", (item_id,)).fetchone()
-    if db.conn().execute("SELECT 1 FROM companions WHERE item_id=? AND role IN ('raw','edit','live') LIMIT 1",
-                         (item_id,)).fetchone():                  # F10·F12: RAW·편집본·라이브 딸린 사본은 일괄 아님
+    # F13: 완전중복은 동반이 "이 사본에만"일 때만 detail.info_only_here 로 막힌다(sure_from). 그 외 이유는 동반 딸리면 일괄 아님
+    if reason != "dup" and db.conn().execute(
+            "SELECT 1 FROM companions WHERE item_id=? AND role IN ('raw','edit','live') LIMIT 1",
+            (item_id,)).fetchone():
         return False
     return sure_from(reason, score, detail, rating=row["rating"] if row else None,
                      named_face=(reason in ("dup", "screenshot") and has_named_face(db, item_id)))
@@ -376,7 +378,7 @@ _SURE_SQL = """(CASE
                ELSE 0 END) THEN 0
           WHEN r.reason IN ('dup','screenshot') AND EXISTS (SELECT 1 FROM faces f WHERE f.item_id=i.id
                AND f.person_id IS NOT NULL AND f.state!='rejected') THEN 0
-          WHEN EXISTS (SELECT 1 FROM companions c WHERE c.item_id=i.id AND c.role IN ('raw','edit','live')) THEN 0
+          WHEN r.reason<>'dup' AND EXISTS (SELECT 1 FROM companions c WHERE c.item_id=i.id AND c.role IN ('raw','edit','live')) THEN 0
           ELSE 1 END)
   ELSE 0 END)""" % {"prot": config.PROTECT_RATING, "shot": config.SCREENSHOT_SURE}
 

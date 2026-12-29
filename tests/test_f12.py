@@ -171,7 +171,7 @@ def test_live_only_here_and_not_sure(db, root):
     assert sure == 0
 
 
-def test_bulk_blocked_for_live_copy_even_if_both_live(app, root):
+def test_bulk_allowed_when_both_live_and_blocked_when_one_live(app, root):
     put_same(root, ["2025/20250301_trip/IMG_1.JPG", "2025/misc/IMG_1.JPG"])
     touch(root / "2025/20250301_trip/IMG_1.MOV", b"l1")
     touch(root / "2025/misc/IMG_1.MOV", b"l2")
@@ -182,10 +182,34 @@ def test_bulk_blocked_for_live_copy_even_if_both_live(app, root):
     cand = item_id(db, "2025/misc/IMG_1.JPG")
     det = json.loads(reasons_of(db, "2025/misc/IMG_1.JPG")["dup"]["detail"])
     assert not det.get("info_only_here")
-    assert app._no_bulk(cand, det)
+    assert not app._no_bulk(cand, det, "dup")                          # F13: 둘 다 라이브면 잃는 게 없다
+    sure = db.conn().execute("SELECT " + candidates._SURE_SQL + " FROM reasons r JOIN items i ON i.id=r.item_id "
+                             "WHERE r.item_id=? AND r.reason='dup'", (cand,)).fetchone()[0]
+    assert sure == 1
     r = app.decide([cand], "drop", bulk=True)
-    assert r["ids"] == [] and r["skipped"] == [cand]
-    assert app.decide([cand], "drop")["ids"] == [cand]                 # 하나씩은 된다
+    assert r["ids"] == [cand]
+
+
+def test_bulk_blocked_when_only_one_has_live_or_raw(app, root):
+    put_same(root, ["2025/20250301_trip/IMG_1.JPG", "2025/misc/IMG_1.JPG"])
+    touch(root / "2025/misc/IMG_1.MOV", b"l2")                         # 라이브는 후보 쪽에만
+    put_same(root, ["2025/20250302_x/B.JPG", "2025/misc2/B.JPG"], seed=5)
+    touch(root / "2025/misc2/B.CR2", b"raw")                           # RAW 도 후보 쪽에만
+    assert app.set_root(str(root), confirm=True)
+    db = app.ensure_db()
+    app.set_scope(["2025"])
+    pipeline(db, app.root, ["2025"])
+    with db.transaction() as c:
+        c.execute("UPDATE items SET rating=3 WHERE rel IN ('2025/20250301_trip/IMG_1.JPG','2025/20250302_x/B.JPG')")
+    candidates.rebuild_groups_and_reasons(db, ["2025"], app.root)
+    for rel in ("2025/misc/IMG_1.JPG", "2025/misc2/B.JPG"):
+        cand = item_id(db, rel)
+        det = json.loads(reasons_of(db, rel)["dup"]["detail"])
+        assert det.get("info_only_here") == 1, rel
+        assert app._no_bulk(cand, det, "dup")
+        r = app.decide([cand], "drop", bulk=True)
+        assert r["ids"] == [] and r["skipped"] == [cand]
+        assert app.decide([cand], "drop")["ids"] == [cand]             # 하나씩은 된다
 
 
 def test_basket_live_only_here(db, root):

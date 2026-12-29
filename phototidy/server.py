@@ -386,11 +386,12 @@ class App:
         return {"scope": clean}
 
     # ------------------------------------------------------------ 후보
-    def _no_bulk(self, iid: int, detail: dict) -> bool:
+    def _no_bulk(self, iid: int, detail: dict, reason: str | None = None) -> bool:
         if detail.get("info") or detail.get("named") or detail.get("info_only_here"):
             return True
-        if self.db.conn().execute("SELECT 1 FROM companions WHERE item_id=? AND role IN ('raw','edit','live') LIMIT 1",
-                                  (iid,)).fetchone():               # F10: _bulk_blocked 과 같은 규칙
+        if reason != "dup" and self.db.conn().execute(   # F13: 완전중복은 "이 사본에만"(info_only_here)일 때만 위에서 막힌다
+                "SELECT 1 FROM companions WHERE item_id=? AND role IN ('raw','edit','live') LIMIT 1",
+                (iid,)).fetchone():
             return True
         return candidates.has_named_face(self.db, iid)
 
@@ -399,7 +400,7 @@ class App:
         no_bulk = False
         for r in e.get("reasons", []):
             det = r.get("detail") or {}
-            if self._no_bulk(e["id"], det):
+            if self._no_bulk(e["id"], det, r["reason"]):
                 no_bulk = True
             rs.append({"reason": r["reason"], "score": r["score"], "detail": detail_text(r["reason"], det),
                        "info": det, "sure": bool(r.get("sure"))})
@@ -484,7 +485,10 @@ class App:
             return True
         if not self._bulk_reason_ok(r["id"]):
             return True
-        for x in c.execute("SELECT detail FROM reasons WHERE item_id=?", (r["id"],)):
+        only_dup = True                                  # F13: 이유가 전부 완전중복이면 동반 일괄 제외는 "이 사본에만"(info_only_here)로
+        for x in c.execute("SELECT reason, detail FROM reasons WHERE item_id=?", (r["id"],)):
+            if x["reason"] != "dup":
+                only_dup = False
             try:
                 det = json.loads(x["detail"]) if x["detail"] else {}
             except ValueError:
@@ -495,8 +499,8 @@ class App:
             if candidates.xmp_info(self.db, self.root, r["id"])["any"]:
                 return True
         # F10·F12: RAW·편집본·라이브가 딸린 사본은 일괄·제안대로에서 뺀다(하나씩 고르게)
-        if c.execute("SELECT 1 FROM companions WHERE item_id=? AND role IN ('raw','edit','live') LIMIT 1",
-                     (r["id"],)).fetchone():
+        if not only_dup and c.execute("SELECT 1 FROM companions WHERE item_id=? AND role IN ('raw','edit','live') LIMIT 1",
+                                      (r["id"],)).fetchone():
             return True
         return candidates.has_named_face(self.db, r["id"])
 
