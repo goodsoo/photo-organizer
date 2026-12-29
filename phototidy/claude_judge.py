@@ -192,8 +192,15 @@ def import_verdicts(db, root, batch: str, verdicts_path) -> dict:
     mpath = judge_dir(root, batch) / "manifest.json"
     if not mpath.is_file():
         raise ValueError(f"매니페스트가 없음: {mpath}")
-    manifest = json.loads(mpath.read_text("utf-8"))
-    cells = {(s["sheet"], c["n"]): c for s in manifest["sheets"] for c in s["cells"]}
+    try:
+        manifest = json.loads(mpath.read_text("utf-8"))
+        cells = {(s["sheet"], c["n"]): c for s in manifest["sheets"] for c in s["cells"]}
+        for c in cells.values():
+            c["item_id"], c["qhash"]                            # 필수 키 확인
+    except (OSError, ValueError) as e:
+        raise ValueError(f"매니페스트를 읽을 수 없음(JSON 오류): {mpath} — {e}") from None
+    except (KeyError, TypeError, AttributeError) as e:
+        raise ValueError(f"매니페스트 형식이 잘못됨(키 누락 {e}): {mpath}") from None
     try:
         data = json.loads(Path(verdicts_path).read_text("utf-8"))
     except (OSError, ValueError) as e:

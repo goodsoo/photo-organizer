@@ -150,3 +150,39 @@ def test_cli_export_import(db, root, setup, tmp_path, capsys):
     assert main(["judge-import", "--root", str(root), "--batch", batch, "--file", str(f)]) == 0
     out = capsys.readouterr()
     assert "반영 1건 · 거부 1건" in out.out
+
+
+# ---------------------------------------------------------------- F4 리뷰 후속
+
+
+def test_cli_export_refuses_other_host_lock(db, root, setup, capsys):
+    db.close()
+    lock = root / "_organizer" / config.LOCK_FILENAME
+    lock.write_text(json.dumps({"pid": 1, "host": "other-mac.local", "time": 1}), "utf-8")
+    assert main(["judge-export", "--root", str(root), "--scope", "2025"]) == 1
+    err = capsys.readouterr().err
+    assert "다른 맥" in err and "other-mac.local" in err
+    assert not (root / "_organizer" / "judge").exists()
+    assert json.loads(lock.read_text("utf-8"))["host"] == "other-mac.local"     # 남의 LOCK 은 그대로
+    lock.unlink()
+    assert main(["judge-export", "--root", str(root), "--scope", "2025"]) == 0
+    assert not lock.exists()                                                 # 끝나면 LOCK 해제
+
+
+def test_import_broken_manifest_is_value_error(db, root, setup, tmp_path, capsys):
+    r = claude_judge.export(db, root, ["2025"])
+    mp = root / "_organizer" / "judge" / r["batch"] / "manifest.json"
+    f = _write(tmp_path, [v(1, 1)])
+    mp.write_text("{broken", "utf-8")
+    with pytest.raises(ValueError, match="매니페스트"):
+        claude_judge.import_verdicts(db, root, r["batch"], f)
+    mp.write_text(json.dumps({"batch": r["batch"]}), "utf-8")                # sheets 키 없음
+    with pytest.raises(ValueError, match="키 누락"):
+        claude_judge.import_verdicts(db, root, r["batch"], f)
+    mp.write_text(json.dumps({"sheets": [{"sheet": 1, "cells": [{"n": 1}]}]}), "utf-8")   # item_id 없음
+    with pytest.raises(ValueError, match="키 누락"):
+        claude_judge.import_verdicts(db, root, r["batch"], f)
+    db.close()
+    assert main(["judge-import", "--root", str(root), "--batch", r["batch"], "--file", str(f)]) == 1
+    err = capsys.readouterr().err.strip().splitlines()
+    assert len(err) == 1 and err[0].startswith("중단: 매니페스트")

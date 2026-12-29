@@ -125,7 +125,8 @@ def cmd_undo_batch(a: argparse.Namespace) -> int:
 
 
 def _with_db(root: str, fn, write: bool):
-    """preflight(+쓰기면 LOCK) 후 fn(db, root). 종료코드·결과 반환."""
+    """preflight(+쓰기면 LOCK) 후 fn(db, root). 종료코드·결과 반환.
+    write = DB 나 `_organizer/` 에 쓰는 명령(judge-export 도 시트를 쓰므로 포함). 다른 맥이 쓰는 중이면 중단."""
     pf = preflight.run_preflight(root, confirm_outside_volumes=True)
     for m in pf.errors:
         print(f"중단: {m}", file=sys.stderr)
@@ -134,7 +135,12 @@ def _with_db(root: str, fn, write: bool):
     if write:
         lk = preflight.acquire_lock(pf.root, force=False)
         if not lk.ok:
-            print(f"중단: LOCK {lk.status} {lk.info}", file=sys.stderr)
+            if lk.status == "other_host":
+                print(f"중단: 다른 맥({lk.info.get('host')})에서 이 폴더를 쓰는 중입니다 (LOCK {lk.info.get('time')})",
+                      file=sys.stderr)
+            else:
+                print(f"중단: phototidy 가 이미 실행 중입니다 (pid {lk.info.get('pid')}) — 앱을 끈 뒤 다시 실행하세요",
+                      file=sys.stderr)
             return 1
     try:
         db = open_db(pf.root)
@@ -156,7 +162,7 @@ def cmd_judge_export(a: argparse.Namespace) -> int:
         if r["count"]:
             print(f"batch {r['batch']} — 내용을 확인한 뒤 스킬에서 시트를 읽게 하세요.")
         return 0
-    return _with_db(a.root, run, write=False)
+    return _with_db(a.root, run, write=True)           # _organizer/judge/ 에 쓴다 → LOCK
 
 
 def cmd_judge_import(a: argparse.Namespace) -> int:
