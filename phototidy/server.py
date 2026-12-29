@@ -37,6 +37,7 @@ CTYPE = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=u
          ".css": "text/css; charset=utf-8"}
 MAX_BODY = 1 << 20
 MAX_DECIDE_IDS = 2000
+PEOPLE_UNKNOWN_MAX = 300               # 모르는 얼굴 보기에 내려 주는 최대 얼굴 수
 PHOTO_EDGE = 2048
 COUNTS_TTL = 2.0
 UI_STATE = {"undecided": "none", "drop": "drop", "keep": "keep"}
@@ -549,8 +550,28 @@ class App:
         return _need(load_faces(), "얼굴")
 
     def people(self) -> dict:
+        """faces.people_summary + 화면용 덧붙임: model_ready, license_lines(모델 받기 옆 원문 두 줄),
+        unknown_faces(묶음 없는 미배정·뺀 얼굴, 최대 PEOPLE_UNKNOWN_MAX — 모르는 얼굴 보기), faces_total."""
         f = self.faces_mod()
-        return f.people_summary(self.need_db(), self.scope)
+        db = self.need_db()
+        out = f.people_summary(db, self.scope)
+        out["model_ready"] = self.model_ready()
+        out["license_lines"] = list(getattr(f, "LICENSE_LINES", ()))
+        scope = Scope(list(self.scope)) if self.scope is not None else None
+        ids = set(scope_item_ids(db, scope)) if scope is not None else None
+        unk, total = [], 0
+        for r in db.conn().execute(
+                "SELECT f.id, f.item_id, f.state, f.cluster FROM faces f JOIN items i ON i.id=f.item_id "
+                "WHERE i.gone=0 ORDER BY f.id"):
+            if ids is not None and r["item_id"] not in ids:
+                continue
+            total += 1
+            if ((r["state"] == "unknown" and r["cluster"] is None) or r["state"] == "rejected") \
+                    and len(unk) < PEOPLE_UNKNOWN_MAX:
+                unk.append({"face_id": r["id"], "item_id": r["item_id"]})
+        out["unknown_faces"] = unk
+        out["faces_total"] = total
+        return out
 
     def xmp_write(self) -> dict:
         f = self.faces_mod()

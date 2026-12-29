@@ -207,3 +207,45 @@ dialog::backdrop { background: rgba(32, 32, 33, 0.45); backdrop-filter: blur(2px
   main { padding: 16px 16px 120px; }
 }
 td:last-child, th:last-child { padding-right: 0; }
+
+/* ---------- 사람 ---------- */
+.people { max-width: 1080px; }
+.page-head .sp { flex: 1; }
+#xmpSlot { display: flex; align-items: center; gap: 12px; }
+.row-gap { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
+.lic { overflow-wrap: anywhere; }
+.ptabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin-bottom: 12px; }
+.ptabs button {
+  font: inherit; background: none; border: 0; border-bottom: 2px solid transparent; margin-bottom: -1px;
+  padding: 8px 12px; color: var(--ink-2); cursor: pointer;
+}
+.ptabs button:hover { color: var(--ink); }
+.ptabs button[aria-current="true"] { color: var(--ink); font-weight: 650; border-bottom-color: var(--ink); }
+.ptabs button:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+.notes { margin-bottom: 12px; }
+.fgrid { display: grid; grid-template-columns: repeat(auto-fill, 120px); gap: 16px 12px; }
+.face { width: 120px; }
+.ftile {
+  position: relative; width: 120px; height: 120px; border-radius: var(--r-thumb); overflow: hidden;
+  background: var(--tile); display: flex; align-items: center; justify-content: center;
+}
+.ftile img { width: 100%; height: 100%; object-fit: cover; display: block; transition: filter 120ms ease-out; }
+.face.out .ftile img, .face.no .ftile img { filter: brightness(0.38) saturate(0.6); }
+.face.ok .ftile img { filter: saturate(0.6); }
+.face .mark { left: 50%; top: 50%; transform: translate(-50%, -50%); }
+.face.out .mark, .face.no .mark { background: rgba(0, 0, 0, 0.6); color: #fff; }
+.face.ok .mark { background: rgba(255, 255, 255, 0.9); color: var(--ink); }
+.face.sel .ftile { outline: 3px solid var(--accent); outline-offset: 2px; }
+#unGrid .ftile { cursor: pointer; }
+.fmeta { display: flex; justify-content: space-between; gap: 6px; margin-top: 6px; font-size: 13px; }
+.fname { font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.face .dbtn:disabled { cursor: default; }
+.namebar { display: flex; align-items: center; gap: 12px; margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--line); flex-wrap: wrap; }
+.namebar label { font-weight: 650; }
+.namebar input {
+  font: inherit; height: 36px; padding: 0 10px; width: 240px; border: 1px solid var(--control-line);
+  border-radius: var(--r-btn); background: var(--panel); color: var(--ink);
+}
+#nameHint { margin-top: 8px; min-height: 20px; }
+.namecreate { display: flex; align-items: center; gap: 12px; margin-top: 4px; }
+.namecreate span { font-weight: 650; }

@@ -330,3 +330,143 @@ def test_lock_released_on_close(tmp_path, root):
     assert preflight.read_lock(os.path.realpath(root))["pid"] == os.getpid()
     srv.close()
     assert preflight.read_lock(os.path.realpath(root)) is None
+
+
+# ---------------------------------------------------------------- 사람 API (T7b)
+
+from PIL import Image                                                    # noqa: E402
+
+from phototidy import faces                                              # noqa: E402
+from phototidy.scan import scan_into_db                                  # noqa: E402
+from tests.conftest import make_image                                    # noqa: E402
+from tests.test_faces import FakeEngine, person_emb, xmp_with_regions    # noqa: E402
+
+
+@pytest.fixture
+def people_srv(tmp_path, root):
+    """모델 없는 app_root + 얼굴 합성 트리(A 4장·B 3장·C 3장, A_0·B_0 에 xmp 이름 영역)."""
+    home = tmp_path / "home"
+    home.mkdir()
+    srv = Server(0, App(home=str(home), app_root=tmp_path / "app"))
+    srv.start_background()
+    y = root / "2025"
+    box = [0.3, 0.2, 0.6, 0.6]
+    table, k = {}, 0
+    for label, base, cnt in (("A", 0, 4), ("B", 1, 3), ("C", 2, 3)):
+        for j in range(cnt):
+            k += 1
+            make_image(y / f"{label}_{j}.jpg", k)
+            table[f"{label}_{j}.jpg"] = [(box, 0.9, person_emb(base, j))]
+    (y / "A_0.jpg.xmp").write_text(xmp_with_regions([("에이", box)]), "utf-8")
+    (y / "B_0.jpg.xmp").write_text(xmp_with_regions([("비", box)]), "utf-8")
+    cl = Client(srv)
+    assert cl.post("/api/root", {"path": str(root), "confirm": True})[0] == 200
+    assert cl.post("/api/scope", {"include": ["2025"]})[0] == 200
+    db = srv.app.db
+    scan_into_db(db, str(root))
+    eng = FakeEngine(table)
+
+    def run():
+        def image_for(iid, rel):
+            eng.current = Path(rel).name
+            return Image.new("RGB", (1000, 800), (128, 128, 128))
+        faces.run_faces(db, root, eng, image_for=image_for)
+    yield srv, cl, root, db, run
+    srv.close()
+
+
+def test_people_no_model_shows_xmp_names_and_license(people_srv):
+    srv, cl, root, db, run = people_srv
+    faces.read_xmp_people(db, root)                                      # 모델 없이도 하는 단계
+    st, s = cl.get("/api/state")
+    assert s["model_ready"] is False
+    st, p = cl.get("/api/people")
+    assert st == 200
+    assert p["model_ready"] is False
+    assert p["license_lines"] == list(faces.LICENSE_LINES)
+    assert {(x["name"], x["count"], x["source"]) for x in p["persons"]} == {("에이", 1, "xmp"), ("비", 1, "xmp")}
+    assert p["faces_total"] == 0 and p["unknown_faces"] == [] and p["clusters"] == [] and p["suggestions"] == []
+    assert p["accuracy_note"] == "제안 정확도: 아직 검증 안 됨" and p["rotated_excluded"] == 0
+    st, pv = cl.get("/api/xmp/preview")
+    assert st == 200 and pv["photos"] == 0
+
+
+def test_people_shape_assign_limit_reject_remove(people_srv):
+    srv, cl, root, db, run = people_srv
+    run()
+    st, p = cl.get("/api/people")
+    assert st == 200
+    assert set(p) >= {"persons", "clusters", "suggestions", "unknown_count", "unknown_faces", "rotated_excluded",
+                      "accuracy_note", "model_ready", "license_lines", "faces_total"}
+    assert p["faces_total"] == 10
+    assert len(p["suggestions"]) == 5
+    assert set(p["suggestions"][0]) >= {"face_id", "item_id", "person_id", "name", "score"}
+    assert len(p["clusters"]) == 1 and p["clusters"][0]["size"] == 3
+    d = [f["dist"] for f in p["clusters"][0]["faces"]]
+    assert d == sorted(d, reverse=True)                                   # 중심에서 먼 순
+    fid = p["suggestions"][0]["face_id"]
+    st, img = cl.get(f"/face/{fid}")
+    assert st == 200 and img[:2] == b"\xff\xd8"
+    # 61개는 거부(400), 아무것도 바뀌지 않음
+    st, e = cl.post("/api/faces/assign", {"face_ids": list(range(1, 62)), "person_id": p["persons"][0]["id"]})
+    assert st == 400 and e["error"]["code"] == "bad_request"
+    assert cl.post("/api/faces/reject", {"face_ids": list(range(1, 62)), "person_id": 1})[0] == 400
+    assert cl.post("/api/faces/remove", {"face_ids": list(range(1, 62))})[0] == 400
+    assert cl.post("/api/faces/assign", {"face_ids": [fid], "person_id": 999999})[0] == 400
+    assert len(cl.get("/api/people")[1]["suggestions"]) == 5
+    # 아님 → 제안에서 빠지고 모르는 얼굴로
+    g = p["suggestions"][0]
+    st, r = cl.post("/api/faces/reject", {"face_ids": [g["face_id"]], "person_id": g["person_id"]})
+    assert st == 200 and r == {"rejected": 1}
+    p2 = cl.get("/api/people")[1]
+    assert g["face_id"] not in {x["face_id"] for x in p2["suggestions"]}
+    assert g["face_id"] in {x["face_id"] for x in p2["unknown_faces"]}
+    # 묶음에서 빼기 → 모르는 얼굴
+    out = p["clusters"][0]["faces"][0]["face_id"]
+    assert cl.post("/api/faces/remove", {"face_ids": [out]})[1] == {"removed": 1}
+    p3 = cl.get("/api/people")[1]
+    assert out in {x["face_id"] for x in p3["unknown_faces"]}
+    assert p3["unknown_count"] == len(p3["unknown_faces"]) == 2
+    # 새 사람: 정확히 같은 이름(NFC·공백)은 기존 인물
+    st, a = cl.post("/api/person", {"name": " 씨 "})
+    assert st == 200 and a["created"] is True and a["name"] == "씨"
+    assert cl.post("/api/person", {"name": "씨"})[1] == {"id": a["id"], "name": "씨", "created": False}
+    assert cl.post("/api/person", {"name": "  "})[0] == 400
+
+
+def test_xmp_preview_write_undo_via_api(people_srv):
+    srv, cl, root, db, run = people_srv
+    run()
+    p = cl.get("/api/people")[1]
+    by = {}
+    for g in p["suggestions"]:
+        by.setdefault(g["person_id"], []).append(g["face_id"])
+    for pid, ids in by.items():                                           # 제안 확인 5
+        assert cl.post("/api/faces/assign", {"face_ids": ids, "person_id": pid})[1] == {"assigned": len(ids)}
+    pid = cl.post("/api/person", {"name": "씨"})[1]["id"]                 # 묶음 이름 3
+    ids = [f["face_id"] for f in p["clusters"][0]["faces"]]
+    assert cl.post("/api/faces/assign", {"face_ids": ids, "person_id": pid})[1] == {"assigned": 3}
+    p = cl.get("/api/people")[1]
+    assert p["clusters"] == [] and p["suggestions"] == []
+    assert {x["name"]: x["count"] for x in p["persons"]} == {"에이": 4, "비": 3, "씨": 3}
+    st, pv = cl.get("/api/xmp/preview")
+    assert st == 200
+    assert pv["photos"] == 8 and pv["suggest_confirmed"] == 5 and pv["cluster_named"] == 3
+    assert {x["name"]: x["photos"] for x in pv["persons"]} == {"에이": 3, "비": 2, "씨": 3}
+    a0 = (root / "2025" / "A_0.jpg.xmp").read_text("utf-8")
+    st, w = cl.post("/api/xmp/write", {})
+    assert st == 200 and w["written"] == 8 and w["created"] == 8 and w["conflicts"] == [] and w["errors"] == []
+    assert (root / "2025" / "C_1.jpg.xmp").exists()
+    assert (root / "2025" / "A_0.jpg.xmp").read_text("utf-8") == a0
+    assert cl.get("/api/xmp/preview")[1]["photos"] == 0
+    h = cl.get("/api/history")[1]
+    row = next(x for x in h["xmp"] if x["batch"] == w["batch"])
+    assert row["written"] == 8 and row["created"] == 8 and row["state"] == "done"
+    st, u = cl.post("/api/xmp/undo", {"batch": w["batch"]})
+    assert st == 200 and u["undone"] == 8 and u["failed"] == []
+    assert not (root / "2025" / "C_1.jpg.xmp").exists()
+    assert (root / "_organizer" / "xmp-backup" / w["batch"] / "undone" / "C_1.jpg.xmp").exists()
+    assert (root / "2025" / "A_0.jpg.xmp").read_text("utf-8") == a0
+    assert next(x for x in cl.get("/api/history")[1]["xmp"] if x["batch"] == w["batch"])["state"] == "undone"
+    assert cl.get("/api/xmp/preview")[1]["photos"] == 8                    # 되돌리면 다시 기록 대상
+    assert cl.post("/api/xmp/undo", {"batch": "nope"})[0] == 404

@@ -124,6 +124,7 @@ async function pollState() {
   renderTop();
   renderBand();
   if (route === 'start') updateStartLive();
+  if (route === 'people') updatePeopleLive();
 }
 
 function renderTop() {
@@ -715,39 +716,463 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
-// ================= 사람 (모델 없음 자리) =================
+// ================= 사람 =================
+// 모델 없음: xmp 인물 + 모델 받기(라이선스 원문 두 줄). 모델 있음: 보기 3개(제안 확인·이름 없는 묶음·모르는 얼굴) + 인물 목록.
+// 이름 붙이기·확인은 화면에 보이는(빼지 않은) 얼굴 id 만 보낸다. 요청당 60개(서버도 막음) — 넘으면 나눠 보냄.
+const FACE_REQ_MAX = 60;
+const P = {
+  data: null, preview: null, view: 'suggest', ci: 0, out: new Set(), done: new Map(), pick: new Set(),
+  liveKey: '', seq: 0, busy: false,
+};
+const PEOPLE_VIEWS = [['suggest', '제안 확인'], ['clusters', '이름 없는 묶음'], ['unknown', '모르는 얼굴']];
+
+function chunks(arr, k = FACE_REQ_MAX) {
+  const out = [];
+  for (let i = 0; i < arr.length; i += k) out.push(arr.slice(i, i + k));
+  return out;
+}
+async function assignFaces(ids, personId) {
+  for (const part of chunks(ids)) await api('/api/faces/assign', { face_ids: part, person_id: personId });
+}
+const nfcTrim = (s) => String(s || '').normalize('NFC').trim();
+
+function peopleLiveKey() {
+  const j = S?.job || {};
+  return `${S?.model_ready ? 1 : 0}|${j.step || ''}|${j.running ? 1 : 0}`;
+}
+// pollState 가 부른다: 모델 받기·얼굴 분석이 끝나면 다시 그리고, 진행 중이면 진행 한 줄만 갱신.
+function updatePeopleLive() {
+  const key = peopleLiveKey();
+  const typing = document.activeElement?.tagName === 'INPUT' && document.activeElement.value;
+  if (P.liveKey && key !== P.liveKey && !typing && !P.busy && !$('xmpDlg')?.open) {
+    P.liveKey = key;
+    renderPeople();
+    return;
+  }
+  const line = $('peopleProg');
+  const j = S?.job;
+  if (line && j?.running && (j.step === 'model' || j.step === 'faces')) {
+    line.textContent = j.step === 'model' ? `받는 중 ${n(j.done)} / ${n(j.total)}MB` : `얼굴 분석 중 ${n(j.done)} / ${n(j.total)}장`;
+  }
+}
+
+async function loadPeople() {
+  const [d, pv] = await Promise.all([api('/api/people'), api('/api/xmp/preview').catch(() => null)]);
+  P.data = d;
+  P.preview = pv;
+  P.data.clusters = (d.clusters || []).slice().sort((a, b) => b.size - a.size || a.id - b.id);
+  P.data.suggestions = (d.suggestions || []).slice().sort((a, b) => (a.score ?? 0) - (b.score ?? 0));
+}
+
 async function renderPeople() {
-  view.innerHTML = `<div class="start"><h1 style="margin-bottom:16px">사람</h1>
-    <p class="notice" data-alert role="alert" hidden></p><div id="peopleBody"><p class="loading">인물 목록을 읽는 중</p></div></div>`;
-  let d;
+  const seq = ++P.seq;
+  if (!view.querySelector('.people')) {
+    view.innerHTML = `<div class="people"><div class="page-head"><h1>사람</h1><span class="sp"></span><span id="xmpSlot"></span></div>
+      <p class="notice" data-alert role="alert" hidden></p><div id="peopleBody"><p class="loading">인물 목록을 읽는 중</p></div></div>`;
+  }
   try {
     if (!S) await pollState();
-    d = await api('/api/people');
+    await loadPeople();
   } catch (e) {
+    if (seq !== P.seq) return;
     $('peopleBody').innerHTML = `<p class="err">${esc(e.message)}</p>`;
     return;
   }
-  const persons = d.persons || [];
-  const downloading = S?.job?.step === 'model' && S.job.running;
-  $('peopleBody').innerHTML = `<section class="panel"><h2>xmp 에 적힌 인물</h2>
-      ${persons.length ? `<table><thead><tr><th>이름</th><th class="r">사진</th></tr></thead><tbody>
-        ${persons.map((p) => `<tr><td>${esc(p.name)}</td><td class="r">${n(p.count)}장</td></tr>`).join('')}</tbody></table>`
-        : '<p class="muted">범위 안 xmp 에 인물 이름이 없습니다.</p>'}
-    </section>
+  if (seq !== P.seq || route !== 'people') return;
+  P.liveKey = peopleLiveKey();
+  const d = P.data;
+  const ready = d.model_ready ?? S?.model_ready;
+  paintXmpSlot(ready);
+  if (!ready) return renderPeopleNoModel();
+  renderPeopleModel();
+}
+
+function paintXmpSlot(ready) {
+  const slot = $('xmpSlot');
+  if (!slot) return;
+  const pv = P.preview;
+  if (!ready || !pv) { slot.innerHTML = ''; return; }
+  const k = pv.photos || 0;
+  slot.innerHTML = `<span class="muted small tnum">${k ? `기록 대기 사진 ${n(k)}장` : '기록할 이름 없음'}</span>
+    <button type="button" class="btn ${k ? 'primary' : ''}" id="xmpBtn" ${k ? '' : 'disabled'}>xmp 에 기록</button>`;
+  $('xmpBtn')?.addEventListener('click', openXmpDialog);
+}
+
+function personsTable(persons, title, emptyText) {
+  return `<section class="panel"><h2>${title}</h2>
+    ${persons.length ? `<table><thead><tr><th>이름</th><th class="r">사진</th>${persons.some((p) => p.suggested) ? '<th class="r">확인 대기</th>' : ''}</tr></thead><tbody>
+      ${persons.map((p) => `<tr><td>${esc(p.name)}</td><td class="r">${n(p.count)}장</td>${persons.some((x) => x.suggested) ? `<td class="r">${p.suggested ? `${n(p.suggested)}개` : ''}</td>` : ''}</tr>`).join('')}</tbody></table>`
+      : `<p class="muted">${emptyText}</p>`}
+  </section>`;
+}
+
+function renderPeopleNoModel() {
+  const d = P.data;
+  const j = S?.job;
+  const downloading = j?.step === 'model' && j.running;
+  const lic = (d.license_lines && d.license_lines.length ? d.license_lines : [
+    'The pretrained models provided with this library are for non-commercial research only',
+    'For open-sourced face recognition models (e.g., buffalo_l package), please contact recognition-oss-pack@insightface.ai for licensing.',
+  ]).map(esc).join('<br>');
+  const xmpPersons = (d.persons || []).filter((p) => p.source === 'xmp');
+  $('peopleBody').innerHTML = `${personsTable(xmpPersons, 'xmp 에 적힌 인물', '범위 안 xmp 에 인물 이름이 없습니다.')}
     <section class="panel"><h2>얼굴 인식</h2>
-      ${S?.model_ready
-        ? '<p class="status">얼굴 모델 준비됨</p>'
-        : `<div class="stack">
-            <p class="status">${downloading ? '얼굴 모델을 받는 중' : '얼굴 모델 없음'}</p>
-            <p class="small muted">The pretrained models provided with this library are for non-commercial research only<br>
-            For open-sourced face recognition models (e.g., buffalo_l package), please contact recognition-oss-pack@insightface.ai for licensing.</p>
-            <div><button type="button" class="btn primary" id="modelBtn" ${downloading ? 'disabled' : ''}>모델 받기</button></div>
-          </div>`}
+      <div class="stack">
+        <p class="status">${downloading ? '얼굴 모델을 받는 중' : j?.step === 'model' && j.error ? '모델을 받지 못함' : '얼굴 모델 없음'}</p>
+        <p class="small muted lic">${lic}</p>
+        <div class="row-gap"><button type="button" class="btn primary" id="modelBtn" ${downloading ? 'disabled' : ''}>모델 받기</button>
+          <span class="muted small tnum" id="peopleProg">${downloading ? `받는 중 ${n(j.done)} / ${n(j.total)}MB` : ''}</span></div>
+      </div>
     </section>`;
   $('modelBtn')?.addEventListener('click', async () => {
     $('modelBtn').disabled = true;
-    try { await api('/api/model/download', {}); await pollState(); renderPeople(); } catch (e) { showError(e); $('modelBtn').disabled = false; }
+    try { await api('/api/model/download', {}); await pollState(); } catch (e) { showError(e); $('modelBtn').disabled = false; }
   });
+}
+
+async function startFaceAnalyze() {
+  try {
+    await api('/api/analyze', { steps: ['faces'] });
+    await pollState();
+  } catch (e) { showError(e); }
+}
+
+function renderPeopleModel() {
+  const d = P.data;
+  const j = S?.job;
+  const facesRunning = j?.running && j.step === 'faces';
+  const otherRunning = j?.running && !facesRunning;
+  const counts = {
+    suggest: d.suggestions.filter((g) => !P.done.has(g.face_id)).length,
+    clusters: d.clusters.length,
+    unknown: d.unknown_count ?? (d.unknown_faces || []).length,
+  };
+  if (!PEOPLE_VIEWS.some(([k]) => k === P.view)) P.view = 'suggest';
+  const notes = [d.accuracy_note || '제안 정확도: 아직 검증 안 됨'];
+  if (d.rotated_excluded) notes.push(`회전된 사진 ${n(d.rotated_excluded)}장은 견본에서 제외`);
+  const analyzeRow = `<div class="row-gap">
+      <button type="button" class="btn ${d.faces_total ? '' : 'primary'}" id="faceAnalyzeBtn" ${j?.running ? 'disabled' : ''}>얼굴 분석</button>
+      <span class="muted small tnum" id="peopleProg">${facesRunning ? `얼굴 분석 중 ${n(j.done)} / ${n(j.total)}장` : otherRunning ? '다른 작업이 끝나면 할 수 있습니다' : d.faces_total ? `찾은 얼굴 ${n(d.faces_total)}개` : ''}</span></div>`;
+  if (!d.faces_total) {
+    $('peopleBody').innerHTML = `<section class="panel"><h2>얼굴 인식</h2><div class="stack">
+        <p class="status">얼굴 모델 준비됨 · 아직 얼굴을 찾지 않았습니다</p>${analyzeRow}</div></section>
+      ${personsTable((d.persons || []).filter((p) => p.source === 'xmp'), 'xmp 에 적힌 인물', '범위 안 xmp 에 인물 이름이 없습니다.')}`;
+    $('faceAnalyzeBtn').addEventListener('click', startFaceAnalyze);
+    return;
+  }
+  $('peopleBody').innerHTML = `
+    <nav class="ptabs" aria-label="보기">${PEOPLE_VIEWS.map(([k, label]) => `<button type="button" data-v="${k}" ${P.view === k ? 'aria-current="true"' : ''}>${label} <span class="tnum">${n(counts[k])}</span></button>`).join('')}</nav>
+    <p class="small muted notes">${notes.map(esc).join(' · ')}</p>
+    <section class="panel" id="pview"></section>
+    ${personsTable(d.persons || [], '인물', '아직 이름 붙은 인물이 없습니다.')}
+    <section class="panel"><h2>얼굴 분석</h2>${analyzeRow}</section>`;
+  $('peopleBody').querySelectorAll('.ptabs button').forEach((b) => b.addEventListener('click', () => {
+    P.view = b.dataset.v;
+    P.pick.clear();
+    renderPeopleModel();
+  }));
+  $('faceAnalyzeBtn').addEventListener('click', startFaceAnalyze);
+  ({ suggest: renderSuggest, clusters: renderClusters, unknown: renderUnknown })[P.view]();
+}
+
+function faceCell(fid, { caption = '', sub = '', buttons = [], state = '' } = {}) {
+  const c = document.createElement('div');
+  c.className = `face ${state}`;
+  c.dataset.fid = fid;
+  c.innerHTML = `<div class="ftile"><img alt=""><span class="mark"></span></div>
+    ${caption || sub ? `<div class="fmeta"><span class="fname">${esc(caption)}</span><span class="muted tnum">${esc(sub)}</span></div>` : ''}
+    ${buttons.length ? `<div class="decide">${buttons.map(([k, label]) => `<button type="button" class="dbtn" data-k="${k}">${label}</button>`).join('')}</div>` : ''}`;
+  fillImg(c.querySelector('img'), `/face/${fid}`);
+  return c;
+}
+
+// ---------- 제안 확인 ----------
+function renderSuggest() {
+  const box = $('pview');
+  const all = P.data.suggestions;
+  const visible = all.slice(0, FACE_REQ_MAX);
+  if (!all.length) {
+    box.innerHTML = `<div class="empty"><b>확인할 제안 없음</b>${P.data.clusters.length ? `이름 없는 묶음 ${n(P.data.clusters.length)}개가 남았습니다.` : ''}</div>`;
+    return;
+  }
+  const open = visible.filter((g) => !P.done.has(g.face_id));
+  box.innerHTML = `<div class="group-head"><h2>제안 <span class="tnum">${n(all.length)}개</span>${all.length > visible.length ? ` <span class="muted small">중 ${n(visible.length)}개 표시</span>` : ''}</h2><span class="sp"></span>
+      <button type="button" class="btn small" id="sugAll" ${open.length ? '' : 'disabled'}>보이는 제안 ${n(open.length)}개 모두 맞음</button></div>
+    <p class="small muted" style="margin-bottom:12px">확신이 낮은 제안부터 보입니다.</p>
+    <div class="fgrid" id="sugGrid"></div>`;
+  const grid = $('sugGrid');
+  for (const g of visible) {
+    const st = P.done.get(g.face_id);
+    const c = faceCell(g.face_id, { caption: g.name, sub: g.score != null ? Number(g.score).toFixed(2) : '', buttons: [['ok', '맞음'], ['no', '아님']], state: st || '' });
+    paintFaceMark(c, st);
+    c.querySelectorAll('.dbtn').forEach((b) => b.addEventListener('click', () => decideSuggest([g], b.dataset.k)));
+    grid.append(c);
+  }
+  $('sugAll').addEventListener('click', () => decideSuggest(visible.filter((g) => !P.done.has(g.face_id)), 'ok'));
+}
+
+function paintFaceMark(c, st) {
+  c.classList.toggle('ok', st === 'ok');
+  c.classList.toggle('no', st === 'no');
+  c.querySelector('.mark').textContent = st === 'ok' ? '맞음' : st === 'no' ? '아님' : '';
+  c.querySelectorAll('.dbtn').forEach((b) => { b.setAttribute('aria-pressed', String(b.dataset.k === st)); b.disabled = !!st; });
+}
+
+async function decideSuggest(list, kind) {
+  if (!list.length || P.busy) return;
+  P.busy = true;
+  const byPerson = new Map();
+  for (const g of list) {
+    if (!byPerson.has(g.person_id)) byPerson.set(g.person_id, []);
+    byPerson.get(g.person_id).push(g.face_id);
+  }
+  try {
+    for (const [pid, ids] of byPerson) {
+      for (const part of chunks(ids)) await api(kind === 'ok' ? '/api/faces/assign' : '/api/faces/reject', { face_ids: part, person_id: pid });
+      ids.forEach((id) => P.done.set(id, kind));
+    }
+  } catch (e) {
+    showError(new Error(`저장하지 못했습니다. ${e.message}`));
+  } finally {
+    P.busy = false;
+  }
+  // 한 화면을 다 처리했으면 새 목록을 받는다(처리한 건 서버 목록에서 빠짐)
+  const vis = P.data.suggestions.slice(0, FACE_REQ_MAX);
+  if (vis.every((g) => P.done.has(g.face_id))) { P.done.clear(); return renderPeople(); }
+  // 화면의 제안 격자는 그대로 두고(맞음·아님 표시 유지) 인물 장수·모르는 얼굴만 새로
+  try {
+    const d = await api('/api/people');
+    Object.assign(P.data, { persons: d.persons, unknown_faces: d.unknown_faces, unknown_count: d.unknown_count });
+  } catch { /* 다음 새로고침 때 맞춰짐 */ }
+  if (route !== 'people' || P.view !== 'suggest') return;
+  renderPeopleModel();
+  refreshXmpSlot();
+}
+
+async function refreshXmpSlot() {
+  try { P.preview = await api('/api/xmp/preview'); } catch { return; }
+  paintXmpSlot(true);
+}
+
+// ---------- 이름 없는 묶음 ----------
+function renderClusters() {
+  const box = $('pview');
+  const cl = P.data.clusters;
+  if (!cl.length) {
+    const u = P.data.unknown_count || 0;
+    box.innerHTML = `<div class="empty"><b>이름 없는 묶음 없음</b>${u ? `모르는 얼굴 ${n(u)}개는 묶을 만큼 같은 얼굴이 없습니다.` : ''}</div>`;
+    return;
+  }
+  P.ci = Math.max(0, Math.min(cl.length - 1, P.ci));
+  const c = cl[P.ci];
+  const kept = c.faces.filter((f) => !P.out.has(f.face_id));
+  box.innerHTML = `<div class="group-head"><h2>묶음 <span class="tnum">${n(P.ci + 1)} / ${n(cl.length)}</span> <span class="muted tnum" style="font-weight:400">얼굴 ${n(kept.length)}개</span></h2><span class="sp"></span>
+      <button type="button" class="btn small" id="cPrev" ${P.ci ? '' : 'disabled'}>이전</button>
+      <button type="button" class="btn small" id="cNext" ${P.ci < cl.length - 1 ? '' : 'disabled'}>다음</button></div>
+    <p class="small muted" style="margin-bottom:12px">중심에서 먼 얼굴부터 보입니다. 다른 사람이면 빼세요.</p>
+    <div class="fgrid" id="clGrid"></div>
+    <div id="nameBar"></div>`;
+  const grid = $('clGrid');
+  for (const f of c.faces) {
+    const out = P.out.has(f.face_id);
+    const cell = faceCell(f.face_id, { buttons: [['out', out ? '뺌' : '빼기']], state: out ? 'out' : '' });
+    cell.querySelector('.mark').textContent = out ? '뺌' : '';
+    const b = cell.querySelector('.dbtn');
+    b.disabled = out;
+    b.setAttribute('aria-pressed', String(out));
+    b.addEventListener('click', () => removeFace(f.face_id));
+    grid.append(cell);
+  }
+  $('cPrev').addEventListener('click', () => { P.ci--; renderClusters(); });
+  $('cNext').addEventListener('click', () => { P.ci++; renderClusters(); });
+  nameBar($('nameBar'), () => c.faces.filter((f) => !P.out.has(f.face_id)).map((f) => f.face_id), afterNamed);
+}
+
+async function removeFace(fid) {
+  try {
+    await api('/api/faces/remove', { face_ids: [fid] });
+    P.out.add(fid);
+  } catch (e) { return showError(e); }
+  const keepFocus = document.activeElement?.id === 'nameIn';
+  renderClusters();
+  if (keepFocus) $('nameIn')?.focus();
+}
+
+async function afterNamed() {
+  P.out.clear();
+  P.pick.clear();
+  await renderPeople(); // 이름 붙인 묶음은 목록에서 빠지니 같은 순번이 다음 묶음
+  if (P.view === 'clusters' || P.view === 'unknown') $('nameIn')?.focus();
+}
+
+// 이름 입력 줄: 기존 인물 자동완성(datalist). Enter = 정확히 일치하면 그 인물에 합침, 아니면 "새 사람 만들기" 한 줄 확인.
+function nameBar(host, getIds, done) {
+  const persons = P.data.persons || [];
+  host.innerHTML = `<div class="namebar">
+      <label for="nameIn">이름</label>
+      <input id="nameIn" type="text" list="personNames" autocomplete="off" spellcheck="false">
+      <datalist id="personNames">${persons.map((p) => `<option value="${esc(p.name)}"></option>`).join('')}</datalist>
+      <button type="button" class="btn" id="nameOk">이름 붙이기</button>
+      <span class="muted small tnum" id="nameCount"></span>
+    </div>
+    <p class="small" id="nameHint" aria-live="polite"></p>
+    <div class="namecreate" id="nameCreate" hidden></div>`;
+  const inp = $('nameIn');
+  const hint = $('nameHint');
+  const count = () => {
+    const k = getIds().length;
+    $('nameCount').textContent = k ? `얼굴 ${n(k)}개` : '';
+    $('nameOk').disabled = !k;
+  };
+  count();
+  const exact = () => {
+    const v = nfcTrim(inp.value);
+    return v ? persons.find((p) => p.name.normalize('NFC') === v) : null;
+  };
+  inp.addEventListener('input', () => {
+    $('nameCreate').hidden = true;
+    const p = exact();
+    hint.textContent = p ? `${p.name}(사진 ${n(p.count)}장)에 합칩니다` : '';
+  });
+  const submit = async () => {
+    const v = nfcTrim(inp.value);
+    const ids = getIds();
+    if (!v || !ids.length || P.busy) return;
+    const p = exact();
+    if (p) return commit(p.id, ids);
+    const box = $('nameCreate');
+    box.hidden = false;
+    box.innerHTML = `<span>새 사람 ‘${esc(v)}’ 만들기</span>
+      <button type="button" class="btn primary small" id="createOk">만들기</button>
+      <button type="button" class="btn small" id="createNo">취소</button>`;
+    $('createNo').addEventListener('click', () => { box.hidden = true; inp.focus(); });
+    $('createOk').addEventListener('click', async () => {
+      try {
+        const r = await api('/api/person', { name: v });
+        await commit(r.id, getIds());
+      } catch (e) { showError(e); }
+    });
+    $('createOk').focus();
+  };
+  const commit = async (pid, ids) => {
+    P.busy = true;
+    $('nameOk').disabled = true;
+    try {
+      await assignFaces(ids, pid);
+    } catch (e) {
+      P.busy = false;
+      $('nameOk').disabled = false;
+      return showError(new Error(`이름을 붙이지 못했습니다. ${e.message}`));
+    }
+    P.busy = false;
+    await done();
+  };
+  inp.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return; // 한글 조합 중 Enter 는 조합 끝내기용
+    if (e.key === 'Enter') { e.preventDefault(); submit(); }
+    if (e.key === 'Escape') { inp.value = ''; hint.textContent = ''; $('nameCreate').hidden = true; }
+  });
+  $('nameOk').addEventListener('click', submit);
+  host.refreshCount = count;
+}
+
+// ---------- 모르는 얼굴 ----------
+function renderUnknown() {
+  const box = $('pview');
+  const list = P.data.unknown_faces || [];
+  const total = P.data.unknown_count ?? list.length;
+  if (!list.length) {
+    box.innerHTML = '<div class="empty"><b>모르는 얼굴 없음</b></div>';
+    return;
+  }
+  box.innerHTML = `<div class="group-head"><h2>모르는 얼굴 <span class="tnum">${n(total)}개</span>${total > list.length ? ` <span class="muted small">중 ${n(list.length)}개 표시</span>` : ''}</h2></div>
+    <p class="small muted" style="margin-bottom:12px">같은 사람 얼굴을 눌러 고른 뒤 이름을 붙입니다.</p>
+    <div class="fgrid" id="unGrid"></div><div id="nameBar"></div>`;
+  const grid = $('unGrid');
+  for (const f of list) {
+    const cell = faceCell(f.face_id, { state: P.pick.has(f.face_id) ? 'sel' : '' });
+    const tile = cell.querySelector('.ftile');
+    tile.setAttribute('role', 'checkbox');
+    tile.tabIndex = 0;
+    tile.setAttribute('aria-checked', String(P.pick.has(f.face_id)));
+    const toggle = () => {
+      if (P.pick.has(f.face_id)) P.pick.delete(f.face_id); else P.pick.add(f.face_id);
+      cell.classList.toggle('sel', P.pick.has(f.face_id));
+      tile.setAttribute('aria-checked', String(P.pick.has(f.face_id)));
+      $('nameBar').refreshCount?.();
+    };
+    tile.addEventListener('click', toggle);
+    tile.addEventListener('keydown', (e) => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); toggle(); } });
+    grid.append(cell);
+  }
+  nameBar($('nameBar'), () => [...P.pick], afterNamed);
+}
+
+// ---------- xmp 기록 ----------
+function xmpDialog() {
+  let d = $('xmpDlg');
+  if (d) return d;
+  d = document.createElement('dialog');
+  d.className = 'confirm';
+  d.id = 'xmpDlg';
+  d.setAttribute('aria-labelledby', 'xmpTitle');
+  d.innerHTML = `<h2 id="xmpTitle"></h2><div id="xmpBody"></div>
+    <p class="err" id="xmpErr" role="alert" hidden></p>
+    <div class="actions" id="xmpActions"></div>`;
+  document.body.append(d);
+  return d;
+}
+
+async function openXmpDialog() {
+  let pv;
+  try { pv = await api('/api/xmp/preview'); } catch (e) { return showError(e); }
+  P.preview = pv;
+  paintXmpSlot(true);
+  if (!pv.photos) return;
+  const d = xmpDialog();
+  $('xmpTitle').textContent = `사진 ${n(pv.photos)}장의 xmp 에 이름을 기록합니다`;
+  $('xmpBody').innerHTML = `<dl class="kv">${(pv.persons || []).map((p) => `<dt>${esc(p.name)}</dt><dd>${n(p.photos)}장</dd>`).join('')}</dl>
+    <p class="small muted" style="margin-top:16px">제안 확인 <span class="tnum">${n(pv.suggest_confirmed)}</span> · 묶음 이름 <span class="tnum">${n(pv.cluster_named)}</span></p>
+    <p class="small muted">이름만 추가합니다. 기록 탭에서 이 묶음을 되돌릴 수 있습니다.</p>`;
+  $('xmpErr').hidden = true;
+  $('xmpActions').innerHTML = `<button type="button" class="btn" id="xmpCancel">취소</button>
+    <button type="button" class="btn primary" id="xmpOk">${n(pv.photos)}장에 기록</button>`;
+  $('xmpCancel').addEventListener('click', () => d.close());
+  $('xmpOk').addEventListener('click', writeXmp);
+  d.showModal();
+  $('xmpCancel').focus();
+}
+
+async function writeXmp() {
+  const ok = $('xmpOk');
+  ok.disabled = true;
+  P.busy = true;
+  let r;
+  try {
+    r = await api('/api/xmp/write', {});
+  } catch (e) {
+    P.busy = false;
+    $('xmpErr').hidden = false;
+    $('xmpErr').textContent = e.message;
+    ok.disabled = false;
+    return;
+  }
+  P.busy = false;
+  refreshXmpSlot();
+  const conflicts = r.conflicts || [];
+  const errors = r.errors || [];
+  $('xmpTitle').textContent = `${n(r.written)}장에 기록했습니다`;
+  $('xmpBody').innerHTML = `<dl class="kv">
+      <dt>기록한 사진</dt><dd>${n(r.written)}장</dd>
+      <dt>새로 만든 사이드카</dt><dd>${n(r.created || 0)}개</dd>
+      <dt>충돌</dt><dd>${n(conflicts.length)}${conflicts.length ? ' (xmp 에 이미 다른 이름이 있어 쓰지 않음)' : ''}</dd>
+      ${errors.length ? `<dt>실패</dt><dd>${n(errors.length)}장</dd>` : ''}
+    </dl>`;
+  $('xmpActions').innerHTML = `<a class="btn" href="#/history" id="xmpHist">기록 탭에서 되돌리기</a>
+    <button type="button" class="btn primary" id="xmpClose">닫기</button>`;
+  $('xmpHist').addEventListener('click', () => $('xmpDlg').close());
+  $('xmpClose').addEventListener('click', () => { $('xmpDlg').close(); renderPeople(); });
+  $('xmpClose').focus();
 }
 
 // ================= 기록 =================
