@@ -114,6 +114,7 @@ function fillImg(img, url) {
 // ---------- 공통 상태 ----------
 let S = null; // /api/state
 let route = 'start';
+let bandDismissed = false; // 분석 끝 띠: 정리 후보 탭에 들어가면 접고, 다음 분석이 시작되면 다시 연다
 
 async function pollState() {
   try {
@@ -161,7 +162,10 @@ function renderBand() {
     return;
   }
   const j = S?.job;
+  if (j?.running) bandDismissed = false;
   if (j && !j.running && !j.error && j.finished && j.kind === 'analyze') {
+    if (route === 'cleanup') bandDismissed = true;
+    if (bandDismissed) { band.hidden = true; return; }
     // 분석 끝 — 다음 분석을 시작하기 전까지 남긴다(F6 M1)
     band.hidden = false;
     $('bandFill').style.width = '100%';
@@ -305,7 +309,7 @@ async function renderRootFixed() {
         ${blocks.map((w) => `<p class="status bad">${esc(w.text)}</p>`).join('')}
         ${warns.map((w) => `<p class="status">${esc(w.text)}</p>`).join('')}
       </div>
-    </section>${SAFE_LINE}
+    </section>
     <section class="panel" id="scopePanel"><h2>범위</h2><p class="loading">폴더를 읽는 중</p></section>`;
   $('repickBtn').addEventListener('click', () => {
     pickerOpen = true;
@@ -653,7 +657,7 @@ $('moveBtn').addEventListener('click', async () => {
   if (b.edited_count) rows.push(['편집본 포함', `${n(b.edited_count)}개`]);
   if (b.named_faces) rows.push(['이름 붙은 얼굴 있는 사진', `${n(b.named_faces)}장`]);
   if (b.info_only_here_count) rows.push(['이 사본에만 인물·위치 정보', `${n(b.info_only_here_count)}장`]);
-  if (b.all_members_dropped_groups) rows.push(['묶음 전원 버림', `${n(b.all_members_dropped_groups)}묶음 — 남는 사진이 없어 이 묶음은 옮기지 않습니다`]);
+  if (b.all_members_dropped_groups) rows.push(['묶음 전원 버림', `${n(b.all_members_dropped_groups)}묶음, 남는 사진이 없어 이 묶음은 옮기지 않습니다`]);
   if (b.protected_skipped) rows.push(['보호돼 빠진 사진', `${n(b.protected_skipped)}장 (★5·xmp 읽기 실패)`]);
   $('confirmRows').innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
   // 무엇을 옮기는지: 썸네일 줄(최대 24장) + 다른 탭의 버림이 섞였으면 한 줄 + 되돌리기 안내(F6 H3)
@@ -814,7 +818,7 @@ async function assignFaces(ids, personId) {
       await api('/api/faces/assign', { face_ids: part, person_id: personId });
     } catch (e) {
       if (!saved) throw e;
-      const err = new Error(`앞의 ${saved}개만 저장됨 — 나머지 ${ids.length - saved}개는 저장하지 못했습니다. ${e.message}`);
+      const err = new Error(`앞의 ${saved}개만 저장됨, 나머지 ${ids.length - saved}개는 저장하지 못했습니다. ${e.message}`);
       err.saved = saved;
       throw err;
     }

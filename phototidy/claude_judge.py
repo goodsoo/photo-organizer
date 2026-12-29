@@ -29,7 +29,7 @@ INSTRUCTIONS = """# 시트 판정 안내
 각 `sheet-NN.jpg` 는 4x4 칸이고 칸 왼쪽 위의 큰 번호(1~16)가 `n` 입니다. 칸마다 사진 한 장을 보고 판정하세요.
 
 ## 판정 기준
-- `junk`: 지워도 되는 것 — 스크린샷·문서·영수증·밈·실수로 찍힌 것·심하게 흐리거나 너무 어두워 쓸 수 없는 것·중복.
+- `junk`: 지워도 되는 것, 스크린샷·문서·영수증·밈·실수로 찍힌 것·심하게 흐리거나 너무 어두워 쓸 수 없는 것·중복.
 - `keep`: 사람·장소·추억이 담겼거나 조금 흐려도 남길 가치가 있는 것.
 - `unsure`: 모르겠으면 이쪽. (지우자는 제안은 사용자가 최종 결정합니다.)
 - `reason`: screenshot | document | receipt | meme | accidental | blurry | dark | duplicate | other
@@ -198,7 +198,7 @@ def import_verdicts(db, root, batch: str, verdicts_path) -> dict:
         for c in cells.values():
             c["item_id"], c["qhash"]                            # 필수 키 확인
     except (OSError, ValueError) as e:
-        raise ValueError(f"매니페스트를 읽을 수 없음(JSON 오류): {mpath} — {e}") from None
+        raise ValueError(f"매니페스트를 읽을 수 없음(JSON 오류): {mpath}, {e}") from None
     except (KeyError, TypeError, AttributeError) as e:
         raise ValueError(f"매니페스트 형식이 잘못됨(키 누락 {e}): {mpath}") from None
     try:

@@ -534,12 +534,12 @@ def move_batch(db: TidyDB, root, confirm_token: str) -> MoveResult:
     c = db.conn()
     rec = db.get_meta(f"basket_token:{confirm_token}") if confirm_token else None
     if rec is None:
-        raise MoveRejected("token", "확인 토큰이 맞지 않습니다 — 바구니를 다시 여세요")
+        raise MoveRejected("token", "확인 토큰이 맞지 않습니다, 바구니를 다시 여세요")
     scope = json.loads(rec).get("scope")
     rows_all = _drop_rows(db, scope)
     tokened = [r for r in rows_all if not r["gone"] and not _db_protected(r)]
     if _token_of(root, tokened) != confirm_token:
-        raise MoveRejected("token_changed", "확인 뒤 바구니 내용이 바뀌었습니다 — 다시 확인하세요")
+        raise MoveRejected("token_changed", "확인 뒤 바구니 내용이 바뀌었습니다, 다시 확인하세요")
 
     res = MoveResult(batch=None)
     root_dev = _dev_of(root)
@@ -718,7 +718,7 @@ def move_batch(db: TidyDB, root, confirm_token: str) -> MoveResult:
                 mb["status"] = "cancelled"
             else:
                 mb["status"] = "failed"               # intent 로 남김 → reconcile 이 정리
-                res.warnings.append(f"되돌리기까지 실패 — 다음 시작 때 점검: {rows_by_id[iid]['rel']}")
+                res.warnings.append(f"되돌리기까지 실패, 다음 시작 때 점검: {rows_by_id[iid]['rel']}")
             _skip(res, rows_by_id[iid], "move_failed", err or "")
 
     # --- ③ 완료 표시 + fullfsync
@@ -1061,20 +1061,20 @@ def reconcile(db: TidyDB, root) -> list[dict]:
         base = {"batch": batch, "item_id": iid, "files": [{"src": r["src"], "dst": r["dst"]} for r in rs]}
         if any(s and d for _, s, d in states):
             out.append(dict(base, kind="intent_both", level="warn",
-                            message="원위치와 휴지 쪽에 모두 파일이 있음 — 아무것도 하지 않음"))
+                            message="원위치와 휴지 쪽에 모두 파일이 있음, 아무것도 하지 않음"))
             continue
         if any(not s and not d for _, s, d in states):
             out.append(dict(base, kind="intent_neither", level="warn",
-                            message="원위치에도 휴지 쪽에도 파일이 없음 — 아무것도 하지 않음"))
+                            message="원위치에도 휴지 쪽에도 파일이 없음, 아무것도 하지 않음"))
             continue
         if all(s for _, s, _ in states):
             with db.transaction() as tx:
                 tx.executemany("DELETE FROM moves WHERE id=?", [(r["id"],) for r in rs])
-            out.append(dict(base, kind="intent_cancelled", level="info", message="옮기기 전에 멈춤 — 의도 취소"))
+            out.append(dict(base, kind="intent_cancelled", level="info", message="옮기기 전에 멈춤, 의도 취소"))
         elif all(d for _, _, d in states):
             with db.transaction() as tx:
                 tx.executemany("UPDATE moves SET state='done', at=? WHERE id=?", [(now, r["id"]) for r in rs])
-            out.append(dict(base, kind="intent_completed", level="info", message="이미 옮겨져 있음 — 완료로 표시"))
+            out.append(dict(base, kind="intent_completed", level="info", message="이미 옮겨져 있음, 완료로 표시"))
         else:
             moved = [r for r, s, d in states if d]
             ok = True
@@ -1161,12 +1161,12 @@ def reconcile(db: TidyDB, root) -> list[dict]:
                             "message": "매니페스트에 기록된 되돌리기를 DB 에 반영"})
             else:
                 out.append({"kind": "restored_detected", "level": "info", "batch": b, "count": n,
-                            "message": "휴지 쪽엔 없고 원위치에 같은 크기 파일이 있음 — 되돌려진 것으로 보고 미결정으로"})
+                            "message": "휴지 쪽엔 없고 원위치에 같은 크기 파일이 있음, 되돌려진 것으로 보고 미결정으로"})
         for w in warns:
             out.append({"kind": "rel_update_failed", "level": "warn", "message": w})
     for b, n in sorted(emptied.items()):
         out.append({"kind": "emptied", "level": "info", "batch": b, "count": n,
-                    "message": "캡틴이 비움(휴지 쪽에 없음) — 오류 아님"})
+                    "message": "캡틴이 비움(휴지 쪽에 없음), 오류 아님"})
     db.fullfsync()
     return out
 

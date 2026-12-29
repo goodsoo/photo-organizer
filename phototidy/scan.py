@@ -504,7 +504,7 @@ def scan_into_db(db: TidyDB, root: str, scope: Scope | list[str] | None = None,
 
         for g in tree.groups:
             if cancel and cancel():
-                summary.warnings.append("취소됨 — 일부만 반영")
+                summary.warnings.append("취소됨, 일부만 반영")
                 cancelled = True
                 break
             rep = g.rep

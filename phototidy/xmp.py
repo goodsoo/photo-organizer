@@ -611,11 +611,11 @@ def apply_write(plan: WritePlan, backup_dir: Path) -> WriteResult:
         if not fresh.target_exists:
             # 만드는 사이에 누가 같은 이름을 만들었으면 덮어쓰지 않는다
             if sidecar_paths(plan.photo_path):
-                return WriteResult(ok=False, path=target, error="사이드카가 그 사이 생김 — 다시 시도")
+                return WriteResult(ok=False, path=target, error="사이드카가 그 사이 생김, 다시 시도")
         _write_atomic(target, new_text, verify, mode, exclusive=not fresh.target_exists)
     except FileExistsError:
         return WriteResult(ok=False, path=target, conflicts=fresh.conflicts,
-                           error="사이드카가 그 사이 생김 — 다시 시도")
+                           error="사이드카가 그 사이 생김, 다시 시도")
     except Exception as e:  # noqa: BLE001
         return WriteResult(ok=False, path=target, backup_path=backup, conflicts=fresh.conflicts,
                            error="%s: %s" % (type(e).__name__, e))

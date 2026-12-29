@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import threading
 import time
 import traceback
@@ -21,6 +22,10 @@ from . import candidates, config
 from .common import cancelled
 from .meta import content_id_map
 from .scan import Scope, scan_into_db
+
+
+class LowDiskSpace(Exception):
+    """분석 중 루트 볼륨 여유 공간 부족(F8)."""
 
 APP_ROOT = Path(__file__).resolve().parent.parent      # 워크트리 (.models.nosync 위치)
 REBUILD_MIN_INTERVAL = 3.0                              # 폴더가 잘게 많을 때 후보 갱신 최소 간격(초)
@@ -156,6 +161,8 @@ class JobRunner:
                     self.db.set_meta("analyzed_at", str(int(time.time())))
                 except Exception:                        # noqa: BLE001 — 표시용 기록, 실패해도 분석은 끝남
                     pass
+        except LowDiskSpace as e:
+            self._finish(str(e))
         except Exception as e:                           # noqa: BLE001
             if not os.path.isdir(self.root):            # 하드가 빠짐(T10a): 원문 예외 대신 안내
                 self._finish("하드가 분리되어 분석을 멈췄습니다. 다시 연결한 뒤 '이어 하기'를 누르면 이어집니다.")
@@ -197,6 +204,7 @@ class JobRunner:
         for k, folder in enumerate(folders):
             if cancelled(cancel):
                 return
+            self._check_free_space()
             ids = candidates.folder_item_ids(self.db, folder)
             ids = [i for i in ids if scope.covers_file(self._rel(i))]
             n = len(ids)
@@ -225,6 +233,15 @@ class JobRunner:
         # ③ 얼굴 (기존 xmp 이름 읽기는 모델 없이도, 검출은 모델 있을 때만)
         if "faces" in steps:
             self._faces(scope)
+
+    def _check_free_space(self) -> None:
+        """폴더마다 루트 볼륨 여유 공간 확인(F8). FREE_MIN_BYTES 미만이면 안내하고 멈춘다(이어 하기로 재개)."""
+        try:
+            free = shutil.disk_usage(self.root).free
+        except OSError:
+            return                                      # 하드가 빠진 경우는 다른 경로가 안내
+        if free < config.FREE_MIN_BYTES:
+            raise LowDiskSpace("하드 여유 공간이 부족해 분석을 멈췄어요")
 
     def _rel(self, item_id: int) -> str:
         r = self.db.conn().execute("SELECT rel FROM items WHERE id=?", (item_id,)).fetchone()

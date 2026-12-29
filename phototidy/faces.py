@@ -204,7 +204,7 @@ class FaceEngine:
     def __init__(self, app_root=None, *, models_root=None, coreml: bool = True):
         root = Path(models_root) if models_root is not None else model_dir(app_root)
         if not model_ready(models_root=root):
-            raise ModelNotReady("얼굴 모델이 없습니다 — 사람 탭에서 '모델 받기'")
+            raise ModelNotReady("얼굴 모델이 없습니다, 사람 탭에서 '모델 받기'")
         from insightface.app import FaceAnalysis
         providers = ["CPUExecutionProvider"]
         kw: dict = {}

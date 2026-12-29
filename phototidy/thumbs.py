@@ -77,6 +77,17 @@ def _imageio_available() -> bool:
 
 
 def imageio_thumb_to_jpeg(src: str, dst: str, edge: int = config.THUMB_LONG_EDGE) -> bool:
+    """ImageIO 축소본을 dst 에 쓴다(상세는 _imageio_thumb). 예외가 나도 `.tmp` 는 남기지 않는다(F8)."""
+    try:
+        return _imageio_thumb(src, dst, edge)
+    finally:
+        try:
+            os.unlink(dst + ".tmp")                         # 성공 땐 이미 replace 로 없음
+        except OSError:
+            pass
+
+
+def _imageio_thumb(src: str, dst: str, edge: int) -> bool:
     """ImageIO 로 회전 반영된 축소본(긴 변 ≤ edge, 확대 안 함)을 만들어 dst 에 JPEG 로 쓴다.
     성공하면 True, 못 하면 False(dst 는 건드리지 않음 — 호출자가 Pillow 로 폴백)."""
     if not _imageio_available():

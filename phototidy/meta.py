@@ -175,7 +175,7 @@ def run_meta(db, root, item_ids: Iterable[int] | None = None,
             et = ExifTool(exe)
             summary["exiftool"] = True
         except OSError as e:
-            summary["warnings"].append(f"exiftool 실행 실패({e}) — PIL EXIF 만 사용")
+            summary["warnings"].append(f"exiftool 실행 실패({e}), PIL EXIF 만 사용")
     else:
         summary["warnings"].append("exiftool 이 없어 PIL EXIF 만 읽습니다(연사·라이브 짝 정보 없음)")
     try:
@@ -184,7 +184,7 @@ def run_meta(db, root, item_ids: Iterable[int] | None = None,
             c = db.conn()
             for i in range(0, total, config.EXIFTOOL_BATCH):
                 if cancelled(cancel):
-                    summary["warnings"].append("취소됨 — 일부만 반영")
+                    summary["warnings"].append("취소됨, 일부만 반영")
                     break
                 chunk = rows[i:i + config.EXIFTOOL_BATCH]
                 live = []
@@ -200,7 +200,7 @@ def run_meta(db, root, item_ids: Iterable[int] | None = None,
                         for d in et.read([abs_path(root, r["rel"]) for r in live]):
                             by_path[d.get("SourceFile")] = d
                     except Exception as e:                  # noqa: BLE001
-                        summary["warnings"].append(f"exiftool 배치 실패({e}) — 이 묶음은 PIL 로 대체")
+                        summary["warnings"].append(f"exiftool 배치 실패({e}), 이 묶음은 PIL 로 대체")
                         et.close()
                         et = None
                 for r in live:

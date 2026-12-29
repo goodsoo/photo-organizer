@@ -347,6 +347,6 @@ def open_db(root: str | os.PathLike, backup: bool = True) -> TidyDB:
     if backup:
         db.backup_status = rotate_backup(p)
         if db.backup_status.startswith("skipped:quick_check"):
-            db.warnings.append("DB 검사(quick_check)에 실패해 백업을 순환하지 않았습니다 — .bak1 을 확인하세요")
+            db.warnings.append("DB 검사(quick_check)에 실패해 백업을 순환하지 않았습니다, .bak1 을 확인하세요")
     db.init_schema()
     return db

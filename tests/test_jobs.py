@@ -149,3 +149,14 @@ def test_mark_missing_skips_only_intent_items(db, root):
     j._mark_missing([a, b])
     gone = {r["id"]: r["gone"] for r in db.conn().execute("SELECT id, gone FROM items")}
     assert gone[a] == 0 and gone[b] == 1
+
+
+def test_low_disk_space_stops_analysis(db, root, monkeypatch):
+    import shutil
+    from collections import namedtuple
+    U = namedtuple("U", "total used free")
+    build(root)
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: U(10, 10, config.FREE_MIN_BYTES - 1))
+    j, s = run(db, root, ["2025"])
+    assert s["error"] == "하드 여유 공간이 부족해 분석을 멈췄어요"
+    assert s["done"] == 0

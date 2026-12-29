@@ -55,7 +55,7 @@ FS_ABORT = frozenset({"ntfs"})                          # 이 파일시스템이
 FS_WARN = frozenset({"exfat", "msdos"})                 # 경고
 FS_PREFERRED = frozenset({"hfs", "apfs"})
 FREE_WARN_BYTES = 5 * 1024 ** 3
-FREE_MIN_BYTES = 500 * 1024 ** 2
+FREE_MIN_BYTES = 200 * 1024 ** 2                        # 분석 중 폴더마다 확인, 이 미만이면 분석을 멈춤(jobs._check_free_space)
 NESTED_SCAN_DEPTH = 3                                   # 자손 쪽 _organizer 탐색 깊이
 
 # ---------------------------------------------------------------- 썸네일·디코딩 (§5.1 §12.1)
@@ -175,7 +175,7 @@ LAST_ROOT_FILE = "last_root.json"
 RECONCILE_MTIME_TOL_NS = 2_000_000_000   # 같은 크기 + mtime 이 이 안이면 같은 파일로 본다(FAT·exFAT 2초 해상도)
 
 # ---------------------------------------------------------------- F6: QA 지적 수정
-FREE_BLOCK_BYTES = 50 * 1024 ** 2        # 이 미만이면 시작 불가(그 위는 경고만 — FREE_MIN_BYTES 는 경고 문구 기준)
+FREE_BLOCK_BYTES = 50 * 1024 ** 2        # 이 미만이면 시작 불가(그 위는 경고만)
 THUMB_EST_BYTES = 200_000                # 사진 한 장당 썸네일 예상 용량(1024px JPEG, 추정치)
 MOVE_SKIP_SHOW = 20                      # 옮기기 결과에 보여 줄 건너뜀 파일명 최대 개수
 CONFIRM_THUMBS = 24                      # 옮기기 확인창 썸네일 최대 장수

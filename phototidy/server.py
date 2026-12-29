@@ -42,7 +42,7 @@ PHOTO_EDGE = 2048
 COUNTS_TTL = 2.0
 UI_STATE = {"undecided": "none", "drop": "drop", "keep": "keep"}
 DB_STATE = {"none": "undecided", "drop": "drop", "keep": "keep"}
-OFFLINE_MSG = ("하드가 연결되어 있지 않습니다 ({root}). 하드를 다시 연결하면 그대로 이어집니다 — "
+OFFLINE_MSG = ("하드가 연결되어 있지 않습니다 ({root}). 하드를 다시 연결하면 그대로 이어집니다, "
                "앱을 끄지 않아도 됩니다.")
 
 
@@ -111,10 +111,10 @@ class App:
         if not isinstance(path, str) or not path.startswith("/"):
             raise ApiError(400, "bad_path", "절대경로가 필요합니다")
         if not os.path.isdir(path):
-            raise ApiError(404, "not_found", "폴더가 없습니다 — 하드가 연결되어 있는지 확인하세요")
+            raise ApiError(404, "not_found", "폴더가 없습니다, 하드가 연결되어 있는지 확인하세요")
         with self.mutex:
             if self.job and self.job.running():
-                raise ApiError(409, "job_running", "분석 중에는 루트를 바꿀 수 없습니다 — 먼저 멈추세요")
+                raise ApiError(409, "job_running", "분석 중에는 루트를 바꿀 수 없습니다, 먼저 멈추세요")
             rc = preflight.check_root(path, home=self.home)
             if rc.status == "reject":
                 raise ApiError(400, "root_refused", rc.reason)
@@ -136,7 +136,8 @@ class App:
             self._counts = (0.0, None)
             self.preflight = {"fs": pf.fs, "writable": pf.writable and not pf.errors, "free_bytes": pf.free_bytes,
                               "warnings": warnings}
-            self._save_last_root(real)
+            if not pf.errors and not any(w["level"] == "block" for w in warnings):
+                self._save_last_root(real)          # 점검 오류가 있는 루트는 기억하지 않음(F8)
             from .meta import find_exiftool
             if not pf.errors and not find_exiftool():
                 warnings.append({"code": "exiftool_missing", "level": "warn",
@@ -267,7 +268,7 @@ class App:
     def need_db(self):
         self.need_root()
         if self.db is None:
-            raise ApiError(409, "not_analyzed", "아직 분석하지 않은 폴더입니다 — 시작 탭에서 분석을 먼저 하세요")
+            raise ApiError(409, "not_analyzed", "아직 분석하지 않은 폴더입니다, 시작 탭에서 분석을 먼저 하세요")
         return self.db
 
     def analyzed(self) -> bool:
@@ -377,7 +378,7 @@ class App:
             clean.append(rel)
         with self.mutex:
             if self.job and self.job.running():
-                raise ApiError(409, "job_running", "분석 중에는 범위를 바꿀 수 없습니다 — 먼저 멈추세요")
+                raise ApiError(409, "job_running", "분석 중에는 범위를 바꿀 수 없습니다, 먼저 멈추세요")
             self.scope = clean
             if db is not None:
                 db.set_meta("scope", json.dumps(clean, ensure_ascii=False))
@@ -533,7 +534,7 @@ class App:
         if g["kind"] != "dup":
             raise ApiError(400, "not_dup", "완전중복 묶음만 제안대로 할 수 있습니다")
         if g["best"] is None:
-            raise ApiError(400, "no_best", "이 묶음엔 남길 대표가 정해지지 않았습니다 — 다시 분석하거나 하나씩 고르세요")
+            raise ApiError(400, "no_best", "이 묶음엔 남길 대표가 정해지지 않았습니다, 다시 분석하거나 하나씩 고르세요")
         mem = [r["item_id"] for r in db.conn().execute(
             "SELECT item_id FROM group_members WHERE group_id=? ORDER BY item_id", (gid,))]
         targets = [i for i in mem if i != g["best"]]
@@ -567,10 +568,15 @@ class App:
         rc: dict[str, int] = {}
         if ids:
             idset = set(ids)
-            for r in c.execute("SELECT item_id, reason FROM reasons"):
-                if r["item_id"] in idset:
+            with_reason: set[int] = set()
+            idl = list(idset)
+            for k in range(0, len(idl), 500):          # 바구니 item_id 로만 조회(SQLite 변수 한도 때문에 500개씩)
+                part = idl[k:k + 500]
+                q = ",".join("?" * len(part))
+                for r in c.execute(f"SELECT item_id, reason FROM reasons WHERE item_id IN ({q})", part):
                     rc[r["reason"]] = rc.get(r["reason"], 0) + 1
-            rc["_none"] = len(idset - {r[0] for r in c.execute("SELECT DISTINCT item_id FROM reasons")})
+                    with_reason.add(r["item_id"])
+            rc["_none"] = len(idset - with_reason)
         b["reason_counts"] = rc
         b.pop("ids", None)
         return b
@@ -782,7 +788,7 @@ class App:
 SKIP_TEXT = {
     "missing": "파일 없음", "changed": "결정한 뒤 파일이 바뀜(미결정으로 되돌림)", "protected_rating5": "★5 보호",
     "protected_xmp": "xmp 읽기 실패로 보호", "other_volume": "다른 볼륨에 있음",
-    "group_all_dropped": "묶음 전원 버림 — 남는 사진이 없음", "keeper_missing": "묶음의 남는 사진을 확인 못 함",
+    "group_all_dropped": "묶음 전원 버림, 남는 사진이 없음", "keeper_missing": "묶음의 남는 사진을 확인 못 함",
     "move_failed": "옮기기 실패",
 }
 

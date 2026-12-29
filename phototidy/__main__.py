@@ -156,7 +156,7 @@ def _with_db(root: str, fn, write: bool):
                 print(f"중단: 다른 맥({lk.info.get('host')})에서 이 폴더를 쓰는 중입니다 (LOCK {lk.info.get('time')})",
                       file=sys.stderr)
             else:
-                print(f"중단: phototidy 가 이미 실행 중입니다 (pid {lk.info.get('pid')}) — 앱을 끈 뒤 다시 실행하세요",
+                print(f"중단: phototidy 가 이미 실행 중입니다 (pid {lk.info.get('pid')}), 앱을 끈 뒤 다시 실행하세요",
                       file=sys.stderr)
             return 1
     try:
@@ -177,7 +177,8 @@ def cmd_judge_export(a: argparse.Namespace) -> int:
         r = claude_judge.export(db, root, a.scope, reasons=a.reason, limit=a.limit)
         print(f"대상 {r['count']}장 · 시트 {r['sheets']}장 · 폴더 {r['dir']}")
         if r["count"]:
-            print(f"batch {r['batch']} — 내용을 확인한 뒤 스킬에서 시트를 읽게 하세요.")
+            print(f"batch {r['batch']}")
+            print("내용을 확인한 뒤 스킬에서 시트를 읽게 하세요.")
         return 0
     return _with_db(a.root, run, write=True)           # _organizer/judge/ 에 쓴다 → LOCK
 
@@ -193,7 +194,7 @@ def cmd_judge_import(a: argparse.Namespace) -> int:
             return 1
         print(f"반영 {r['accepted']}건 · 거부 {len(r['rejected'])}건")
         for x in r["rejected"]:
-            print(f"거부: 시트 {x['sheet']} 칸 {x['n']} — {x['why']}", file=sys.stderr)
+            print(f"거부: 시트 {x['sheet']} 칸 {x['n']}, {x['why']}", file=sys.stderr)
         return 0
     return _with_db(a.root, run, write=True)
 

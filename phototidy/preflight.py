@@ -81,7 +81,7 @@ def check_root(path: str, home: str | None = None) -> RootCheck:
         return RootCheck("reject", "경로를 확인할 수 없음", path)
     if not os.path.isdir(real):
         return RootCheck("reject", "폴더가 아님" if os.path.exists(real)
-                         else "폴더가 없습니다 — 하드가 연결되어 있는지 확인하세요", real)
+                         else "폴더가 없습니다, 하드가 연결되어 있는지 확인하세요", real)
     home = os.path.realpath(home or os.path.expanduser("~"))
     parts = [unicodedata.normalize("NFC", p) for p in Path(real).parts]
     if real == home:
@@ -98,7 +98,7 @@ def check_root(path: str, home: str | None = None) -> RootCheck:
             return RootCheck("reject", "홈의 Library 아래는 루트로 쓸 수 없음", real)
     vol = config.VOLUMES_PREFIX
     if not (real == vol or real.startswith(vol + os.sep)):
-        return RootCheck("confirm", "외장 볼륨(/Volumes) 밖의 폴더입니다 — 맞는지 한 번 확인하세요", real)
+        return RootCheck("confirm", "외장 볼륨(/Volumes) 밖의 폴더입니다, 맞는지 한 번 확인하세요", real)
     return RootCheck("ok", "", real)
 
 
@@ -308,9 +308,9 @@ def run_preflight(root: str, confirm_outside_volumes: bool = False, home: str | 
         res.warnings.append("파일시스템 종류를 확인하지 못함")
     elif any(x in res.fs for x in config.FS_ABORT):
         res.ok = False
-        res.errors.append(f"파일시스템이 {res.fs} 입니다 — 이름 바꾸기·되돌리기가 안전하지 않아 중단합니다")
+        res.errors.append(f"파일시스템이 {res.fs} 입니다, 이름 바꾸기·되돌리기가 안전하지 않아 중단합니다")
     elif res.fs in config.FS_WARN:
-        res.warnings.append(f"파일시스템이 {res.fs} 입니다 — 동반 파일(._*) 처리가 달라 주의가 필요합니다")
+        res.warnings.append(f"파일시스템이 {res.fs} 입니다, 동반 파일(._*) 처리가 달라 주의가 필요합니다")
     elif res.fs not in config.FS_PREFERRED:
         res.warnings.append(f"알 수 없는 파일시스템({res.fs})")
 
@@ -329,16 +329,16 @@ def run_preflight(root: str, confirm_outside_volumes: bool = False, home: str | 
         # F6: 50MB 미만만 시작 불가. 그 위로 부족하면 썸네일 예상 용량을 알려 주는 경고만.
         if res.free_bytes < config.FREE_BLOCK_BYTES:
             res.ok = False
-            res.errors.append(f"여유 공간이 너무 적음({res.free_bytes // 1024 ** 2} MB) — 분석 기록을 쓸 자리가 없습니다")
+            res.errors.append(f"여유 공간이 너무 적음({res.free_bytes // 1024 ** 2} MB), 분석 기록을 쓸 자리가 없습니다")
         elif res.free_bytes < config.FREE_WARN_BYTES:
             per_k = config.THUMB_EST_BYTES * 1000 // 1_000_000
-            res.warnings.append(f"여유 공간 {res.free_bytes // 1024 ** 2} MB — 썸네일이 사진 1,000장에 약 {per_k} MB 를 씁니다")
+            res.warnings.append(f"여유 공간 {res.free_bytes // 1024 ** 2} MB, 썸네일이 사진 1,000장에 약 {per_k} MB 를 씁니다")
 
     res.nested = find_nested_roots(real, require_db=True)
     if res.nested["ancestors"]:
-        res.warnings.append(f"상위 폴더에 이미 _organizer 가 있음: {res.nested['ancestors'][0]} — 그 폴더를 루트로 쓰길 권함")
+        res.warnings.append(f"상위 폴더에 이미 _organizer 가 있음: {res.nested['ancestors'][0]}, 그 폴더를 루트로 쓰길 권함")
     if res.nested["descendants"]:
-        res.warnings.append(f"하위 폴더에 _organizer 가 있음: {res.nested['descendants'][0]} — 이 루트가 더 상위라면 기록이 둘로 나뉨")
+        res.warnings.append(f"하위 폴더에 _organizer 가 있음: {res.nested['descendants'][0]}, 이 루트가 더 상위라면 기록이 둘로 나뉨")
 
     info = read_lock(real)
     if info:
