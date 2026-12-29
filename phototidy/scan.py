@@ -549,9 +549,9 @@ def scan_into_db(db: TidyDB, root: str, scope: Scope | list[str] | None = None,
 
         # --- 사라진 행 후보 = 이번에 범위 안에서 안 보인 행 + 이미 gone 인 행
         moved_ids = {r[0] for r in c.execute("SELECT DISTINCT item_id FROM moves WHERE state='done'")}
-        # 이동 중·이동해 둔 항목(intent/done)은 _삭제예정 에 있으니 안 보이는 게 정상 — gone 표시 안 함(F4).
-        # gone=1 로 두면 되돌린 뒤 다음 스캔 전까지 후보·결정에서 빠진다.
-        moving_ids = moved_ids | {r[0] for r in c.execute("SELECT DISTINCT item_id FROM moves WHERE state='intent'")}
+        # 이동 도중(intent) 항목만 gone 표시 예외 — 끝나지 않은 이동은 reconcile 이 정리한다(F5).
+        # 이동을 마친(done) 항목은 예전처럼 gone=1 — 사람 탭·counts 에서 빠지고, 되돌리기가 gone=0 으로 돌린다.
+        intent_ids = {r[0] for r in c.execute("SELECT DISTINCT item_id FROM moves WHERE state='intent'")}
         gone_pool: dict[tuple[int, str], list[int]] = {}
         newly_gone: list[int] = []
         for r in ([] if cancelled else rows.values()):
@@ -562,8 +562,8 @@ def scan_into_db(db: TidyDB, root: str, scope: Scope | list[str] | None = None,
                     continue                                   # 이번 범위 밖 — 건드리지 않음
                 if _under(r["rel"], tree.unreadable):
                     continue                                   # 폴더를 못 읽음 — 이번엔 판단 보류
-                if r["id"] in moving_ids:
-                    continue                                   # 이동(의도·완료) 항목 — gone 아님
+                if r["id"] in intent_ids:
+                    continue                                   # 이동 도중(intent) 항목 — gone 아님
                 newly_gone.append(r["id"])
             if r["id"] in moved_ids:
                 continue                                       # 이동해 둔 항목엔 새 파일을 붙이지 않음

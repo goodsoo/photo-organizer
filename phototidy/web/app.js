@@ -743,8 +743,28 @@ function chunks(arr, k = FACE_REQ_MAX) {
   for (let i = 0; i < arr.length; i += k) out.push(arr.slice(i, i + k));
   return out;
 }
+// 청크 중간에 실패하면 앞 청크는 이미 저장됐다 — e.saved 에 그 수를 담고 "앞의 N개만 저장됨" 으로 알린다.
 async function assignFaces(ids, personId) {
-  for (const part of chunks(ids)) await api('/api/faces/assign', { face_ids: part, person_id: personId });
+  let saved = 0;
+  for (const part of chunks(ids)) {
+    try {
+      await api('/api/faces/assign', { face_ids: part, person_id: personId });
+    } catch (e) {
+      if (!saved) throw e;
+      const err = new Error(`앞의 ${saved}개만 저장됨 — 나머지 ${ids.length - saved}개는 저장하지 못했습니다. ${e.message}`);
+      err.saved = saved;
+      throw err;
+    }
+    saved += part.length;
+  }
+  return saved;
+}
+// 묶음 하나에 얼굴이 아주 많아도 한 화면엔 CLUSTER_SHOW 개만(중심에서 먼 순 앞쪽). 나머지는 이름 붙인 뒤 다음 화면에서.
+const CLUSTER_SHOW = 60;
+function clusterPage(faces, out) {
+  const shown = faces.slice(0, CLUSTER_SHOW);
+  const kept = shown.filter((f) => !out.has(f.face_id));
+  return { shown, kept, total: faces.length, rest: Math.max(0, faces.length - shown.length) };
 }
 const nfcTrim = (s) => String(s || '').normalize('NFC').trim();
 
@@ -831,7 +851,7 @@ function renderPeopleNoModel() {
     <section class="panel"><h2>얼굴 인식</h2>
       <div class="stack">
         <p class="status">${downloading ? '얼굴 모델을 받는 중' : j?.step === 'model' && j.error ? '모델을 받지 못함' : '얼굴 모델 없음'}</p>
-        <p class="small muted lic">${lic}</p>
+        <p class="lic">${lic}</p>
         <div class="row-gap"><button type="button" class="btn primary" id="modelBtn" ${downloading ? 'disabled' : ''}>모델 받기</button>
           <span class="muted small tnum" id="peopleProg">${downloading ? `받는 중 ${n(j.done)} / ${n(j.total)}MB` : ''}</span></div>
       </div>
@@ -977,15 +997,17 @@ function renderClusters() {
   }
   P.ci = Math.max(0, Math.min(cl.length - 1, P.ci));
   const c = cl[P.ci];
-  const kept = c.faces.filter((f) => !P.out.has(f.face_id));
-  box.innerHTML = `<div class="group-head"><h2>묶음 <span class="tnum">${n(P.ci + 1)} / ${n(cl.length)}</span> <span class="muted tnum" style="font-weight:400">얼굴 ${n(kept.length)}개</span></h2><span class="sp"></span>
+  const pg = clusterPage(c.faces, P.out);
+  const kept = pg.kept;
+  const cnt = pg.rest ? `얼굴 ${n(pg.total)}개 중 ${n(pg.shown.length)}개` : `얼굴 ${n(kept.length)}개`;
+  box.innerHTML = `<div class="group-head"><h2>묶음 <span class="tnum">${n(P.ci + 1)} / ${n(cl.length)}</span> <span class="muted tnum" style="font-weight:400">${cnt}</span></h2><span class="sp"></span>
       <button type="button" class="btn small" id="cPrev" ${P.ci ? '' : 'disabled'}>이전</button>
       <button type="button" class="btn small" id="cNext" ${P.ci < cl.length - 1 ? '' : 'disabled'}>다음</button></div>
-    <p class="small muted" style="margin-bottom:12px">중심에서 먼 얼굴부터 보입니다. 다른 사람이면 빼세요.</p>
+    <p class="small muted" style="margin-bottom:12px">중심에서 먼 얼굴부터 보입니다. 다른 사람이면 빼세요.${pg.rest ? ` 이름은 보이는 얼굴에만 붙고, 나머지 ${n(pg.rest)}개는 다음 화면에 나옵니다.` : ''}</p>
     <div class="fgrid" id="clGrid"></div>
     <div id="nameBar"></div>`;
   const grid = $('clGrid');
-  for (const f of c.faces) {
+  for (const f of pg.shown) {
     const out = P.out.has(f.face_id);
     const cell = faceCell(f.face_id, { buttons: [['out', out ? '뺌' : '빼기']], state: out ? 'out' : '' });
     cell.querySelector('.mark').textContent = out ? '뺌' : '';
@@ -997,7 +1019,7 @@ function renderClusters() {
   }
   $('cPrev').addEventListener('click', () => { P.ci--; renderClusters(); });
   $('cNext').addEventListener('click', () => { P.ci++; renderClusters(); });
-  nameBar($('nameBar'), () => c.faces.filter((f) => !P.out.has(f.face_id)).map((f) => f.face_id), afterNamed);
+  nameBar($('nameBar'), () => clusterPage(c.faces, P.out).kept.map((f) => f.face_id), afterNamed);
 }
 
 async function removeFace(fid) {
@@ -1074,6 +1096,10 @@ function nameBar(host, getIds, done) {
     } catch (e) {
       P.busy = false;
       $('nameOk').disabled = false;
+      if (e.saved) {                                    // 일부는 저장됨 — 화면을 새로 그리고 알린다
+        await done();
+        return showError(e);
+      }
       return showError(new Error(`이름을 붙이지 못했습니다. ${e.message}`));
     }
     P.busy = false;

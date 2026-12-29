@@ -333,6 +333,23 @@ def test_detect_marks_gone(root, db):
     assert db.conn().execute("SELECT gone FROM items").fetchone()[0] == 1
 
 
+def test_detect_gone_rule_matches_scan(root, db):
+    """사라진 사진: 이동 도중(intent)이면 gone 아님, 이동을 마친(done) 건 gone=1(F5 — scan 과 같은 규칙)."""
+    make_image(root / "2025" / "a.jpg", 1)
+    make_image(root / "2025" / "b.jpg", 2)
+    scan_into_db(db, str(root))
+    ids = {r["rel"]: r["id"] for r in db.conn().execute("SELECT id, rel FROM items")}
+    a, b = ids["2025/a.jpg"], ids["2025/b.jpg"]
+    (root / "2025" / "a.jpg").unlink()
+    (root / "2025" / "b.jpg").unlink()
+    with db.transaction() as tx:
+        tx.execute("INSERT INTO moves(batch,item_id,src,dst,state,at) VALUES('m',?,'2025/a.jpg','_삭제예정/a.jpg','intent',0)", (a,))
+        tx.execute("INSERT INTO moves(batch,item_id,src,dst,state,at) VALUES('m',?,'2025/b.jpg','_삭제예정/b.jpg','done',0)", (b,))
+    r = faces.detect_faces(db, root, None, FakeEngine({}))
+    gone = {x["id"]: x["gone"] for x in db.conn().execute("SELECT id, gone FROM items")}
+    assert r["gone"] == 1 and gone[a] == 0 and gone[b] == 1
+
+
 # ====================================================================== 공개 샘플 + 실제 모델
 
 

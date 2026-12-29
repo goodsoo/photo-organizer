@@ -587,3 +587,92 @@ def test_app_js_shortcuts_use_code_outside_inputs():
     for code in ("KeyX", "KeyS", "KeyU", "KeyJ", "KeyK", "Space"):
         assert f"'{code}'" in body
     assert body.index("INPUT") < body.index("route !== 'cleanup'")
+
+
+def test_moved_photo_leaves_people_and_counts_until_undo(people_srv):
+    """옮긴 뒤 재스캔 → gone=1 이라 사람 탭·counts 에서 빠지고, 되돌리면 다시 보인다(F5)."""
+    from phototidy import moves
+    srv, cl, root, db, run = people_srv
+    run()
+    i = db.conn().execute("SELECT id FROM items WHERE rel LIKE '%C_0.jpg'").fetchone()[0]
+
+    def seen():
+        srv.app._counts = (0.0, None)
+        p = cl.get("/api/people")[1]
+        fids = {f["item_id"] for c in p["clusters"] for f in c["faces"]}
+        fids |= {g["item_id"] for g in p["suggestions"]}
+        return i in fids, cl.get("/api/state")[1]["counts"]["items"]
+
+    assert seen() == (True, 10)
+    st = os.stat(root / "2025/C_0.jpg")
+    db.set_decision(i, "drop", st.st_size, st.st_mtime_ns)
+    b = moves.basket_summary(db, root, None)
+    res = moves.move_batch(db, root, b["confirm_token"])
+    scan_into_db(db, str(root))
+    assert db.conn().execute("SELECT gone FROM items WHERE id=?", (i,)).fetchone()[0] == 1
+    assert seen() == (False, 9)
+    moves.undo_batch(db, root, res.batch)
+    assert db.conn().execute("SELECT gone FROM items WHERE id=?", (i,)).fetchone()[0] == 0
+    assert seen() == (True, 10)
+
+
+def _js_block(js: str, start: str, end: str) -> str:
+    i = js.index(start)
+    return js[i:js.index(end, i)]
+
+
+@pytest.mark.skipif(__import__("shutil").which("node") is None, reason="node 없음")
+def test_app_js_cluster_page_and_partial_assign():
+    """묶음은 60개씩만 보이고 이름은 보이는(빼지 않은) 얼굴에만, 청크 중 실패면 '앞의 N개만 저장됨'(F5). node 로 실행."""
+    js = (REPO / "phototidy" / "web" / "app.js").read_text("utf-8")
+    src = (_js_block(js, "const FACE_REQ_MAX", "\nconst P = {") + "\n"
+           + _js_block(js, "function chunks(", "\nconst nfcTrim"))
+    harness = src + r"""
+let calls = [];
+let failAt = 2;
+async function api(path, body) {
+  calls.push(body.face_ids.length);
+  if (calls.length === failAt) throw new Error('서버 오류');
+}
+(async () => {
+  const faces = Array.from({ length: 150 }, (_, i) => ({ face_id: i + 1 }));
+  const pg = clusterPage(faces, new Set([1, 2]));
+  const out = { shown: pg.shown.length, kept: pg.kept.length, total: pg.total, rest: pg.rest,
+                firstKept: pg.kept[0].face_id, lastKept: pg.kept[pg.kept.length - 1].face_id };
+  const ids = Array.from({ length: 130 }, (_, i) => i + 1);
+  try { await assignFaces(ids, 7); out.err = null; } catch (e) { out.err = e.message; out.saved = e.saved; }
+  out.calls = calls;
+  calls = []; failAt = 1;
+  try { await assignFaces(ids, 7); } catch (e) { out.err1 = e.message; out.saved1 = e.saved ?? null; }
+  console.log(JSON.stringify(out));
+})();
+"""
+    r = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0, r.stderr
+    o = json.loads(r.stdout)
+    assert (o["shown"], o["kept"], o["total"], o["rest"]) == (60, 58, 150, 90)
+    assert (o["firstKept"], o["lastKept"]) == (3, 60)
+    assert o["calls"] == [60, 60] and o["saved"] == 60 and o["err"].startswith("앞의 60개만 저장됨")
+    assert o["err1"] == "서버 오류" and o["saved1"] is None              # 하나도 못 저장했으면 원래 오류 그대로
+
+
+def test_app_js_cluster_header_and_license_contrast():
+    """'N개 중 60개' 표시 + 라이선스 문구는 muted/small 이 아니라 본문색·일반 크기(F5). 정적 검사."""
+    js = (REPO / "phototidy" / "web" / "app.js").read_text("utf-8")
+    body = _js_block(js, "function renderClusters()", "\nasync function removeFace")
+    assert "개 중 ${n(pg.shown.length)}개" in body and "for (const f of pg.shown)" in body
+    assert "c.faces.filter" not in body                                    # 숨은 얼굴에 이름 붙이지 않음
+    assert '<p class="lic">' in js and "small muted lic" not in js
+    css = (REPO / "phototidy" / "web" / "style.css").read_text("utf-8")
+    line = next(x for x in css.splitlines() if x.startswith(".lic "))
+    assert "color: var(--ink)" in line and "font-size: 15px" in line
+
+    def lum(h):
+        v = [int(h[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+        v = [x / 12.92 if x <= 0.03928 else ((x + 0.055) / 1.055) ** 2.4 for x in v]
+        return 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2]
+    import re as _re
+    ink = _re.search(r"--ink: (#[0-9A-Fa-f]{6})", css).group(1)
+    panel = _re.search(r"--panel: (#[0-9A-Fa-f]{6})", css).group(1)
+    a, b = sorted((lum(ink), lum(panel)))
+    assert (b + 0.05) / (a + 0.05) >= 4.5

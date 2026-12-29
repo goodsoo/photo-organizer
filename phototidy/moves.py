@@ -1122,13 +1122,12 @@ def reconcile(db: TidyDB, root) -> list[dict]:
         size = sizes.get(r["dst"])
         mt = mtimes[b].get(r["dst"])
         cp = None
-        if not is_rep and (size is None or mt is None):
-            cp = c.execute("SELECT size, mtime FROM companions WHERE item_id=? AND rel_nfc=?",
+        if not is_rep and size is None:
+            cp = c.execute("SELECT size FROM companions WHERE item_id=? AND rel_nfc=?",
                            (r["item_id"], nfc(r["src"]))).fetchone()
         if size is None:
             size = r["item_size"] if is_rep else (cp["size"] if cp is not None else None)
-        if mt is None:                       # 매니페스트에 없으면 DB(스캔 때 mtime_ns)
-            mt = r["item_mtime"] if is_rep else (cp["mtime"] if cp is not None else None)
+        # 매니페스트에 mtime 이 없으면(옛 매니페스트) DB 값으로 대신하지 않고 mtime 비교 생략(F5 — 예전 동작)
         hit = None
         if size is not None:
             for t, via in [(t, "manifest") for t in undo.get(r["dst"], [])] + [(r["src"], "src")]:

@@ -999,7 +999,8 @@ def o_batch(out):
     return out[0]["batch"]
 
 
-def test_reconcile_mtime_from_db_when_manifest_has_none(root, db, tmp_path):
+def test_reconcile_skips_mtime_when_manifest_has_none(root, db, tmp_path):
+    """옛 매니페스트(mtime 없음)면 DB mtime 으로 대신 비교하지 않고 크기만 본다(F5)."""
     img(root, "a.jpg")
     scan(db, root)
     drop(db, root, "a.jpg")
@@ -1013,7 +1014,8 @@ def test_reconcile_mtime_from_db_when_manifest_has_none(root, db, tmp_path):
     shutil.copyfile(tmp_path / "x.jpg", root / "a.jpg")
     st = os.stat(root / "a.jpg")
     os.utime(root / "a.jpg", ns=(st.st_atime_ns, st.st_mtime_ns + 10 * 10**9))
-    assert [o["kind"] for o in moves.reconcile(db, root)] == ["emptied"]
+    assert [o["kind"] for o in moves.reconcile(db, root)] != ["emptied"]
+    assert db.conn().execute("SELECT state FROM moves").fetchone()[0] == "undone"
 
 
 def test_undo_prunes_empty_trash_folders_keeps_batches(root, db):
@@ -1041,15 +1043,30 @@ def test_undo_from_manifest_prunes_empty_trash_folders(root, db):
     assert not (root / T / "x").exists() and (root / T / ".batches").is_dir()
 
 
-def test_scan_after_move_not_gone_and_undo_keeps_visible(root, db):
+def test_scan_after_move_done_is_gone_and_undo_restores(root, db):
+    """이동을 마친(done) 항목은 다음 스캔에서 gone=1, 되돌리면 gone=0(F5 — F4 예외를 intent 로 좁힘)."""
     img(root, "2025/a.jpg")
     scan(db, root)
     i = drop(db, root, "2025/a.jpg")
     res = go(db, root)[1]
-    scan(db, root)                                                        # 분석이 이동 뒤에 다시 스캔
+    scan(db, root)
     gone = lambda: db.conn().execute("SELECT gone FROM items WHERE id=?", (i,)).fetchone()[0]  # noqa: E731
-    assert gone() == 0
-    with db.transaction() as tx:                                          # 예전 버전이 gone=1 로 남겼어도
-        tx.execute("UPDATE items SET gone=1 WHERE id=?", (i,))
+    assert gone() == 1
     u = moves.undo_batch(db, root, res.batch)
     assert u.restored == 1 and gone() == 0
+    scan(db, root)
+    assert gone() == 0
+
+
+def test_scan_during_move_intent_not_gone(root, db):
+    """이동 도중(intent) 항목은 원위치에 없어도 gone 표시 안 함(reconcile 몫)."""
+    img(root, "2025/a.jpg")
+    scan(db, root)
+    i = iid(db, "2025/a.jpg")
+    (root / "_삭제예정").mkdir(exist_ok=True)
+    os.rename(root / "2025/a.jpg", root / "_삭제예정/a.jpg")
+    with db.transaction() as tx:
+        tx.execute("INSERT INTO moves(batch,item_id,src,dst,state,at) VALUES('b',?,?,?,'intent',0)",
+                   (i, "2025/a.jpg", "_삭제예정/a.jpg"))
+    scan(db, root)
+    assert db.conn().execute("SELECT gone FROM items WHERE id=?", (i,)).fetchone()[0] == 0

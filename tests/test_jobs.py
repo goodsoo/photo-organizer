@@ -130,8 +130,8 @@ def test_only_one_job(db, root):
     j.join(120)
 
 
-def test_mark_missing_skips_moved_items(db, root):
-    """분석 도중 바구니에서 옮겨진 항목(moves intent/done)은 gone 으로 두지 않는다(F4)."""
+def test_mark_missing_skips_only_intent_items(db, root):
+    """분석 도중 사라진 항목: 이동 도중(intent)만 gone 예외, 이동을 마친(done) 건 gone=1(F5 — scan 과 같은 규칙)."""
     import os
     from phototidy.scan import scan_into_db
     build(root)
@@ -141,8 +141,10 @@ def test_mark_missing_skips_moved_items(db, root):
     os.rename(root / "2025/f0/a.jpg", root / "a-moved.jpg")
     os.rename(root / "2025/f0/blur.jpg", root / "b-lost.jpg")
     with db.transaction() as tx:
-        tx.execute("INSERT INTO moves(batch,item_id,src,dst,state,at) VALUES('b',?,?,?,'done',0)",
+        tx.execute("INSERT INTO moves(batch,item_id,src,dst,state,at) VALUES('b',?,?,?,'intent',0)",
                    (a, "2025/f0/a.jpg", "_삭제예정/2025/f0/a.jpg"))
+        tx.execute("INSERT INTO moves(batch,item_id,src,dst,state,at) VALUES('b',?,?,?,'done',0)",
+                   (b, "2025/f0/blur.jpg", "_삭제예정/2025/f0/blur.jpg"))
     j = JobRunner(db, root, lambda: ["2025"], app_root=root)
     j._mark_missing([a, b])
     gone = {r["id"]: r["gone"] for r in db.conn().execute("SELECT id, gone FROM items")}

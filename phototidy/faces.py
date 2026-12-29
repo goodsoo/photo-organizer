@@ -295,6 +295,8 @@ def detect_faces(db, root, item_ids: Iterable[int] | None, engine,
             try:
                 im = getimg(iid, r["rel"])
             except FileNotFoundError:
+                if c.execute("SELECT 1 FROM moves WHERE item_id=? AND state='intent' LIMIT 1", (iid,)).fetchone():
+                    continue                                # 이동 도중(intent) — gone 아님(scan 과 같은 규칙, F5)
                 c.execute("UPDATE items SET gone=1 WHERE id=?", (iid,))
                 summary["gone"] += 1
                 b.tick()

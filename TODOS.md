@@ -81,3 +81,4 @@
 - [ ] **F4 백로그**(LOG 기준, 처리 여부는 커밋 로그 확인): 서버 bulk 자격 검사, decide_group best NULL 400, 분석 중 이동 항목 gone 표시, 한글 자판 단축키(e.code), Content-Length 음수, `_SURE_SQL` json_valid CASE 중첩, judge-export LOCK·매니페스트 오류 메시지, reconcile via=src mtime 비교, unlink 예외.
 - [ ] 서버를 다시 켜면 루트를 매번 다시 고름(마지막 루트 기억 없음), 되돌린 뒤 빈 폴더 잔존, 하드 분리 띠 문구 중복(T10a).
 - [ ] CLI `analyze` 는 아직 "구현 전"(화면의 분석 버튼만 동작).
+- [ ] **main 에 합친 뒤 README 실행 경로 갱신**: README "실행"의 경로가 워크트리(`.claude/worktrees/night-2026-12-29`)를 가리킨다.

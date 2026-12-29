@@ -213,7 +213,7 @@ td:last-child, th:last-child { padding-right: 0; }
 .page-head .sp { flex: 1; }
 #xmpSlot { display: flex; align-items: center; gap: 12px; }
 .row-gap { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
-.lic { overflow-wrap: anywhere; }
+.lic { overflow-wrap: anywhere; color: var(--ink); font-size: 15px; } /* 라이선스 원문: 본문 대비·크기(F5) */
 .ptabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin-bottom: 12px; }
 .ptabs button {
   font: inherit; background: none; border: 0; border-bottom: 2px solid transparent; margin-bottom: -1px;

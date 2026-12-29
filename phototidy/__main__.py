@@ -124,14 +124,31 @@ def cmd_undo_batch(a: argparse.Namespace) -> int:
     return 0 if not res.failed else 1
 
 
+def _local_serve(info: dict | None) -> bool:
+    """LOCK 이 같은 맥의 살아 있는 다른 phototidy(보통 serve) 것인가."""
+    import os
+    import socket
+    if not info or info.get("host") != socket.gethostname():
+        return False
+    pid = info.get("pid")
+    return isinstance(pid, int) and pid != os.getpid() and preflight._pid_alive(pid)
+
+
 def _with_db(root: str, fn, write: bool):
     """preflight(+쓰기면 LOCK) 후 fn(db, root). 종료코드·결과 반환.
-    write = DB 나 `_organizer/` 에 쓰는 명령(judge-export 도 시트를 쓰므로 포함). 다른 맥이 쓰는 중이면 중단."""
+    write = DB 나 `_organizer/` 에 쓰는 명령(judge-export 도 시트를 쓰므로 포함). 다른 맥이 쓰는 중이면 중단.
+    같은 맥에서 살아 있는 serve 가 LOCK 을 잡고 있으면 막지 않고 LOCK 없이 진행(F5) — export 는 DB 읽기 +
+    `_organizer/judge/` 쓰기, import 는 busy_timeout 으로 serve 와 DB 쓰기를 나눈다."""
     pf = preflight.run_preflight(root, confirm_outside_volumes=True)
-    for m in pf.errors:
+    shared = write and _local_serve(pf.lock)
+    errors = [m for m in pf.errors if not (shared and m.startswith("이미 실행 중인 phototidy"))]
+    for m in errors:
         print(f"중단: {m}", file=sys.stderr)
-    if pf.errors:
+    if errors:
         return 1
+    if shared:
+        print(f"앱(pid {pf.lock.get('pid')})이 켜져 있어 함께 씁니다.", file=sys.stderr)
+        write = False                                   # 남의 LOCK — 잡지도 풀지도 않음
     if write:
         lk = preflight.acquire_lock(pf.root, force=False)
         if not lk.ok:

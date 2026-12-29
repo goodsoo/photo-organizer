@@ -1,4 +1,5 @@
 import json
+import os
 
 import pytest
 from PIL import Image
@@ -186,3 +187,36 @@ def test_import_broken_manifest_is_value_error(db, root, setup, tmp_path, capsys
     assert main(["judge-import", "--root", str(root), "--batch", r["batch"], "--file", str(f)]) == 1
     err = capsys.readouterr().err.strip().splitlines()
     assert len(err) == 1 and err[0].startswith("중단: 매니페스트")
+
+
+# ---------------------------------------------------------------- F5 리뷰 후속
+
+
+def test_cli_runs_alongside_local_serve_lock(db, root, setup, tmp_path, capsys):
+    """같은 맥의 살아 있는 serve 가 LOCK 을 잡고 있어도 export/import 는 진행, LOCK 은 그대로(F5)."""
+    import socket
+    import subprocess
+    import sys as _sys
+    p = subprocess.Popen([_sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        lock = root / "_organizer" / config.LOCK_FILENAME
+        body = json.dumps({"pid": p.pid, "host": socket.gethostname(), "time": 1})
+        lock.write_text(body, "utf-8")
+        assert main(["judge-export", "--root", str(root), "--scope", "2025"]) == 0
+        out = capsys.readouterr().out
+        batch = out.split("batch ")[1].split()[0]
+        assert lock.read_text("utf-8") == body                                # serve 의 LOCK 은 그대로
+        f = _write(tmp_path, [v(1, 1)])
+        assert main(["judge-import", "--root", str(root), "--batch", batch, "--file", str(f)]) == 0
+        assert "반영 1건" in capsys.readouterr().out
+        assert lock.read_text("utf-8") == body
+    finally:
+        p.kill()
+        p.wait()
+
+
+def test_cli_still_refuses_other_host_lock_alive(db, root, setup, capsys):
+    lock = root / "_organizer" / config.LOCK_FILENAME
+    lock.write_text(json.dumps({"pid": os.getpid(), "host": "other-mac.local", "time": 1}), "utf-8")
+    assert main(["judge-export", "--root", str(root), "--scope", "2025"]) == 1
+    assert "다른 맥" in capsys.readouterr().err
