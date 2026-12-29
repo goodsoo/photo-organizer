@@ -377,6 +377,14 @@ def plan_write(photo_path, add_persons, add_regions, orientation: int, *, dims: 
                 plan.error = "사이드카 파싱 실패: %s (%s)" % (sp.name, info.error if info else "읽기 실패")
                 return plan
             continue  # 다른 동반 사이드카는 중복 판단에만 쓰므로 실패해도 무시
+        if i == 0:
+            try:
+                has_comment = "<!--" in _read_text(sp)
+            except OSError:
+                has_comment = False
+            if has_comment:                                    # 다시 쓰면 주석이 사라진다 — 보호
+                plan.error = "comments"
+                return plan
         have_persons.update(info.persons)
         have_regions.extend(info.regions)
 
@@ -493,8 +501,13 @@ def _empty_doc() -> ET.Element:
     return root
 
 
-def _write_atomic(target: Path, text: str, verify, mode: int | None) -> None:
-    """같은 폴더 임시 파일(`._tmp-*.xmp` — 스캐너가 무시하는 이름)에 쓰고 verify(tmp_path) 통과 시 os.replace."""
+def _write_atomic(target: Path, text: str, verify, mode: int | None, exclusive: bool = False) -> None:
+    """같은 폴더 임시 파일(`._tmp-*.xmp` — 스캐너가 무시하는 이름)에 쓰고 verify(tmp_path) 통과 시 os.replace.
+
+    exclusive=True(새 사이드카 생성): os.link(tmp, target) 으로 "이미 있으면 실패"를 원자적으로 보장하고
+    tmp 는 지운다(FileExistsError 는 호출자에게 전달). 하드링크가 안 되는 파일시스템이면 O_CREAT|O_EXCL 로
+    자리를 잡은 뒤 os.replace.
+    """
     fd, tmp = tempfile.mkstemp(prefix="._tmp-", suffix=".xmp", dir=target.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
@@ -504,7 +517,18 @@ def _write_atomic(target: Path, text: str, verify, mode: int | None) -> None:
         verify(Path(tmp))
         if mode is not None:
             os.chmod(tmp, mode)
-        os.replace(tmp, target)
+        if exclusive:
+            try:
+                os.link(tmp, target)
+                os.unlink(tmp)
+            except FileExistsError:
+                raise
+            except OSError:
+                fd2 = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)   # 이미 있으면 FileExistsError
+                os.close(fd2)
+                os.replace(tmp, target)
+        else:
+            os.replace(tmp, target)
     except BaseException:
         if os.path.exists(tmp):
             os.unlink(tmp)
@@ -572,7 +596,10 @@ def apply_write(plan: WritePlan, backup_dir: Path) -> WriteResult:
             # 만드는 사이에 누가 같은 이름을 만들었으면 덮어쓰지 않는다
             if sidecar_paths(plan.photo_path):
                 return WriteResult(ok=False, path=target, error="사이드카가 그 사이 생김 — 다시 시도")
-        _write_atomic(target, new_text, verify, mode)
+        _write_atomic(target, new_text, verify, mode, exclusive=not fresh.target_exists)
+    except FileExistsError:
+        return WriteResult(ok=False, path=target, conflicts=fresh.conflicts,
+                           error="사이드카가 그 사이 생김 — 다시 시도")
     except Exception as e:  # noqa: BLE001
         return WriteResult(ok=False, path=target, backup_path=backup, conflicts=fresh.conflicts,
                            error="%s: %s" % (type(e).__name__, e))
@@ -583,14 +610,25 @@ def apply_write(plan: WritePlan, backup_dir: Path) -> WriteResult:
 # ---------------------------------------------------------------- 되돌리기
 
 
-def _prune(parent_map: dict, el: ET.Element) -> None:
-    """el 이 비었으면 떼고, 부모도 비었으면 위로 반복(Description 까지)."""
+_STRUCT_ATTRS = {R + "about": "", R + "parseType": None}   # 비어 있으면 떼도 되는 구조 속성(None = 값 무관)
+
+
+def _prune(parent_map: dict, el: ET.Element, gone: set[tuple[str, str]] | None = None) -> None:
+    """el 이 비었으면 떼고, 부모도 비었으면 위로 반복(Description 까지).
+
+    다른 속성(예: xmp:Rating="5")을 가진 요소는 비어 보여도 떼지 않는다. 뗀 컨테이너의 속성 지문은 gone 에
+    넣어 보존 검증이 우리가 만든 컨테이너(쓰기 때 새로 만든 Description 등)를 허용하게 한다."""
     while True:
         par = parent_map.get(el)
         if par is None or len(el) or (el.text and el.text.strip()):
             return
         if el.tag == q("x", "xmpmeta") or el.tag == R + "RDF":
             return
+        if any(k not in _STRUCT_ATTRS or (_STRUCT_ATTRS[k] is not None and v != _STRUCT_ATTRS[k])
+               for k, v in el.attrib.items()):
+            return
+        if gone is not None:
+            gone |= _fingerprint(el, _path_of(parent_map, el))
         par.remove(el)
         el = par
 
@@ -618,7 +656,7 @@ def _remove_added(root: ET.Element, added: list[dict]) -> tuple[list[dict], set[
                         par = parent_map[li]
                         gone |= _fingerprint(li, _path_of(parent_map, li))
                         par.remove(li)
-                        _prune(parent_map, par)
+                        _prune(parent_map, par, gone)
                         removed.append(a)
                         break
                 if a in removed:
@@ -636,7 +674,7 @@ def _remove_added(root: ET.Element, added: list[dict]) -> tuple[list[dict], set[
                         par = parent_map[li]
                         gone |= _fingerprint(li, _path_of(parent_map, li))
                         par.remove(li)
-                        _prune(parent_map, par)
+                        _prune(parent_map, par, gone)
                         removed.append(a)
                         done = True
                         break

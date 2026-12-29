@@ -80,6 +80,7 @@ class TreeResult:
     groups: list[Group]
     orphans: list[str]          # 짝 없는 xmp/aae 의 rel
     warnings: list[str]
+    unreadable: list[str] = field(default_factory=list)   # 읽지 못했거나 없는 범위 폴더 rel (아래 행은 gone 판단 보류)
 
 
 @dataclass
@@ -160,7 +161,8 @@ class Scope:
 # ---------------------------------------------------------------- 순회
 
 
-def _list_dir(root: str, dir_rel: str, warnings: list[str]) -> tuple[list[FileEntry], list[str]]:
+def _list_dir(root: str, dir_rel: str, warnings: list[str],
+              unreadable: list[str] | None = None) -> tuple[list[FileEntry], list[str]]:
     """폴더 하나: (파일 엔트리들, 하위 폴더 이름들). 심볼릭 링크·무시 파일은 건너뜀."""
     path = os.path.join(root, dir_rel) if dir_rel else root
     files: list[FileEntry] = []
@@ -169,6 +171,8 @@ def _list_dir(root: str, dir_rel: str, warnings: list[str]) -> tuple[list[FileEn
         it = sorted(os.scandir(path), key=lambda e: e.name)
     except OSError as e:
         warnings.append(f"폴더를 읽지 못함: {dir_rel or '.'} ({e.strerror})")
+        if unreadable is not None:
+            unreadable.append(dir_rel)
         return files, subdirs
     for e in it:
         try:
@@ -189,7 +193,8 @@ def _list_dir(root: str, dir_rel: str, warnings: list[str]) -> tuple[list[FileEn
 
 
 def iter_folders(root: str, scope: Scope | None = None,
-                 warnings: list[str] | None = None) -> Iterator[tuple[str, list[FileEntry]]]:
+                 warnings: list[str] | None = None,
+                 unreadable: list[str] | None = None) -> Iterator[tuple[str, list[FileEntry]]]:
     """범위 안 모든 폴더를 (상대경로, 파일 엔트리들)로 순회. 제외 규칙은 §5.3."""
     scope = scope or Scope(None)
     warnings = warnings if warnings is not None else []
@@ -204,12 +209,14 @@ def iter_folders(root: str, scope: Scope | None = None,
                 continue
             if not os.path.isdir(os.path.join(root, rel)):
                 warnings.append(f"범위 폴더가 없음: {rel}")
+                if unreadable is not None:
+                    unreadable.append(rel)
                 continue
             stack.append(rel)
     stack.reverse()
     while stack:
         d = stack.pop()
-        files, subdirs = _list_dir(root, d, warnings)
+        files, subdirs = _list_dir(root, d, warnings, unreadable)
         yield d, files
         nxt = []
         for name in subdirs:
@@ -411,11 +418,33 @@ def scan_tree(root: str, scope: Scope | list[str] | None = None,
     warnings: list[str] = []
     groups: list[Group] = []
     orphans: list[str] = []
-    for _, files in iter_folders(root, scope, warnings):
+    unreadable: list[str] = []
+    for _, files in iter_folders(root, scope, warnings, unreadable):
         g, o = build_groups(files, content_ids)
         groups.extend(g)
         orphans.extend(o)
-    return TreeResult(groups, orphans, warnings)
+    return TreeResult(groups, orphans, warnings, unreadable)
+
+
+def _db_content_ids(c) -> dict[str, str]:
+    """DB 에 저장된 ContentIdentifier -> {rel_nfc: id}. 라이브 동반 MOV 는 대표 항목의 ID 를 물려받는다
+    (동반 파일은 자기 ID 칸이 없어서, 안 그러면 한쪽만 ID 가 있는 것으로 보여 짝이 풀린다)."""
+    out = {r["rel_nfc"]: r["content_id"] for r in c.execute(
+        "SELECT rel_nfc, content_id FROM items WHERE content_id IS NOT NULL AND content_id != ''")}
+    for r in c.execute(
+            "SELECT k.rel_nfc, i.content_id FROM companions k JOIN items i ON i.id=k.item_id "
+            "WHERE k.role='live' AND i.content_id IS NOT NULL AND i.content_id != ''"):
+        out.setdefault(r["rel_nfc"], r["content_id"])
+    return out
+
+
+def _under(rel: str, folders: list[str]) -> bool:
+    n = nfc(rel)
+    for f in folders:
+        f = nfc(f)
+        if f == "" or n.startswith(f + "/"):
+            return True
+    return False
 
 
 # ---------------------------------------------------------------- 지문
@@ -454,6 +483,8 @@ def scan_into_db(db: TidyDB, root: str, scope: Scope | list[str] | None = None,
     """
     if not isinstance(scope, Scope):
         scope = Scope(scope)
+    if content_ids is None:
+        content_ids = _db_content_ids(db.conn())
     tree = scan_tree(root, scope, content_ids)
     summary = ScanSummary(orphans=tree.orphans, warnings=list(tree.warnings))
     now = int(time.time())
@@ -517,6 +548,7 @@ def scan_into_db(db: TidyDB, root: str, scope: Scope | list[str] | None = None,
             b.tick()
 
         # --- 사라진 행 후보 = 이번에 범위 안에서 안 보인 행 + 이미 gone 인 행
+        moved_ids = {r[0] for r in c.execute("SELECT DISTINCT item_id FROM moves WHERE state='done'")}
         gone_pool: dict[tuple[int, str], list[int]] = {}
         newly_gone: list[int] = []
         for r in ([] if cancelled else rows.values()):
@@ -525,7 +557,11 @@ def scan_into_db(db: TidyDB, root: str, scope: Scope | list[str] | None = None,
             if not r["gone"]:
                 if not scope.covers_file(r["rel"]):
                     continue                                   # 이번 범위 밖 — 건드리지 않음
+                if _under(r["rel"], tree.unreadable):
+                    continue                                   # 폴더를 못 읽음 — 이번엔 판단 보류
                 newly_gone.append(r["id"])
+            if r["id"] in moved_ids:
+                continue                                       # 이동해 둔 항목엔 새 파일을 붙이지 않음
             if r["qhash"]:
                 gone_pool.setdefault((r["size"], r["qhash"]), []).append(r["id"])
 

@@ -307,3 +307,75 @@ def test_cancel_does_not_mark_gone(tree, db):
     scan_into_db(db, str(root))
     s = scan_into_db(db, str(root), cancel=lambda: True)
     assert s.gone == 0
+
+
+# ------------------------------------------------------------------ 리뷰 지적 수정
+
+def test_scan_into_db_uses_stored_content_ids(root, db):
+    make_image(root / "a" / "IMG_1.HEIC", 1)
+    touch(root / "a" / "IMG_1.MOV", b"live")
+    touch(root / "a" / "IMG_1.xmp", b"<x/>")
+    scan_into_db(db, str(root))
+    iid = rows(db)["a/IMG_1.HEIC"]["id"]
+    assert [r["role"] for r in db.conn().execute("SELECT role FROM companions WHERE item_id=? ORDER BY role", (iid,))] \
+        == ["live", "xmp"]                                          # ID 없음 -> stem 규칙으로 짝
+    # meta 가 ID 를 채웠는데 MOV 는 다른 ID(별개 동영상) -> 재스캔은 DB ID 로 짝짓기를 풀어야 함
+    db.conn().execute("UPDATE items SET content_id='A' WHERE id=?", (iid,))
+    db.conn().execute("UPDATE companions SET rel_nfc=rel_nfc")      # 동반 MOV 는 대표의 ID 를 물려받음
+    scan_into_db(db, str(root))
+    assert [r["role"] for r in db.conn().execute("SELECT role FROM companions WHERE item_id=? ORDER BY role", (iid,))] \
+        == ["live", "xmp"]                                          # 같은 ID 라 짝 유지
+    # 대표 ID 가 있는데 같은 stem 별개 동영상(자기 ID 가 따로 저장된 항목)이면 동반으로 안 붙는다
+    make_image(root / "b" / "IMG_2.HEIC", 2)
+    touch(root / "b" / "IMG_2.MOV", b"other")
+    scan_into_db(db, str(root))
+    ids = {r["rel_nfc"]: r["id"] for r in db.conn().execute("SELECT id, rel_nfc FROM items")}
+    db.conn().execute("UPDATE items SET content_id='P' WHERE id=?", (ids["b/IMG_2.HEIC"],))
+    db.conn().execute("DELETE FROM companions WHERE rel_nfc='b/IMG_2.MOV'")
+    db.conn().execute("INSERT INTO items(rel, rel_nfc, folder, size, mtime, qhash, ext, kind, content_id, "
+                      "first_seen, last_seen) VALUES('b/IMG_2.MOV','b/IMG_2.MOV','b',4,1,'zz','.mov','video','Q',1,1)")
+    scan_into_db(db, str(root))
+    got = {r["rel_nfc"]: r for r in db.conn().execute("SELECT * FROM items")}
+    assert got["b/IMG_2.MOV"]["kind"] == "video"
+    assert db.conn().execute("SELECT COUNT(*) FROM companions WHERE item_id=? AND role='live'",
+                             (ids["b/IMG_2.HEIC"],)).fetchone()[0] == 0
+
+
+def test_unreadable_folder_rows_not_marked_gone(root, db, monkeypatch):
+    make_image(root / "a" / "one.jpg", 1)
+    make_image(root / "b" / "two.jpg", 2)
+    scan_into_db(db, str(root))
+    import phototidy.scan as sc
+    real = os.scandir
+
+    def fake(path="."):
+        if str(path).endswith("/a"):
+            raise PermissionError(13, "Permission denied")
+        return real(path)
+    monkeypatch.setattr(sc.os, "scandir", fake)
+    s = scan_into_db(db, str(root))
+    assert s.gone == 0 and rows(db)["a/one.jpg"]["gone"] == 0
+    assert any("읽지 못함" in w for w in s.warnings)
+
+
+def test_missing_scope_folder_rows_not_marked_gone(root, db):
+    make_image(root / "a" / "one.jpg", 1)
+    scan_into_db(db, str(root), ["a"])
+    shutil.rmtree(root / "a")
+    s = scan_into_db(db, str(root), ["a"])
+    assert s.gone == 0 and rows(db)["a/one.jpg"]["gone"] == 0 and s.warnings
+
+
+def test_moved_item_not_target_of_rejoin(root, db):
+    make_image(root / "a" / "one.jpg", 1)
+    scan_into_db(db, str(root))
+    old = rows(db)["a/one.jpg"]
+    db.conn().execute("INSERT INTO moves(batch, item_id, src, dst, state, at) VALUES('b1', ?, 'a/one.jpg', "
+                      "'z/one.jpg', 'done', 1)", (old["id"],))
+    data = (root / "a" / "one.jpg").read_bytes()
+    (root / "a" / "one.jpg").unlink()
+    (root / "n").mkdir()
+    (root / "n" / "new.jpg").write_bytes(data)                       # 같은 지문의 새 파일
+    s = scan_into_db(db, str(root))
+    assert not s.rejoined and s.new == 1
+    assert rows(db)["n/new.jpg"]["id"] != old["id"]

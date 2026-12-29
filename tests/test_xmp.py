@@ -367,3 +367,45 @@ def test_exiftool_sees_written_values(d):
     assert "XMP-mwg-rs:RegionInfo" in data
     names = [r.get("Name") for r in data["XMP-mwg-rs:RegionInfo"]["RegionList"]]
     assert "이영희" in names and "김철수" in names
+
+
+# ---------------------------------------------------------------- 리뷰 지적 수정
+
+
+def test_undo_with_description_without_about_attr(d):
+    ph = photo(d)
+    src = (XP_B + '\n<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+           '<rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="5"/></rdf:RDF></x:xmpmeta>\n' + XP_E + "\n")
+    put(d, "IMG_0001.HEIC.xmp", src)
+    res = xmp.apply_write(xmp.plan_write(ph, ["가나"], [], 1), d / "bk")
+    assert res.ok, res.error
+    u = xmp.undo_write(json.loads(json.dumps(res.to_dict())), d / "trash")
+    assert u.ok and u.action == "removed_values", u.error
+    info = xmp.read_xmp(d / "IMG_0001.HEIC.xmp")
+    assert info.rating == 5 and info.persons == []
+
+
+def test_comments_in_sidecar_are_protected(d):
+    ph = photo(d)
+    text = sample().replace("<rdf:RDF", "<!-- 소중한 메모 -->\n<rdf:RDF", 1)
+    p = put(d, "IMG_0001.HEIC.xmp", text)
+    before = p.read_text(encoding="utf-8")
+    res = xmp.apply_write(xmp.plan_write(ph, ["새사람"], [], 1), d / "bk")
+    assert not res.ok and res.error == "comments"
+    assert p.read_text(encoding="utf-8") == before
+
+
+def test_create_new_sidecar_does_not_overwrite_racing_file(d, monkeypatch):
+    ph = photo(d)
+    plan = xmp.plan_write(ph, ["가"], [], 1)
+    target = plan.target
+    real = xmp._write_atomic
+
+    def racing(t, text, verify, mode, exclusive=False):
+        target.write_text("누군가 먼저 만듦", encoding="utf-8")      # 검증 직전에 경쟁 생성
+        return real(t, text, verify, mode, exclusive)
+    monkeypatch.setattr(xmp, "_write_atomic", racing)
+    res = xmp.apply_write(plan, d / "bk")
+    assert not res.ok
+    assert target.read_text(encoding="utf-8") == "누군가 먼저 만듦"
+    assert not list(d.glob("._tmp-*"))
