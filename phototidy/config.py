@@ -89,3 +89,68 @@ DBSCAN_EPS = 0.5
 DBSCAN_MIN_SAMPLES = 3
 DBSCAN_MAX_FACES = 30000                # 넘으면 폴더 단위 분할 (TODOS)
 XMP_WRITE_MAX_FACES = 60
+
+# ---------------------------------------------------------------- T5: 이동·되돌리기 (P5 · §4 moves)
+MOVE_BATCHES_DIRNAME = ".batches"       # _삭제예정/.batches/<batch>.json 매니페스트
+MOVE_GUARD_GROUP_KINDS = ("dup", "burst")   # 남는 구성원 0 이면 거부하는 묶음 종류 (완전중복·연사)
+MOVE_SUFFIX_FMT = " (tidy-{n})"         # 목적지(또는 되돌리기 원위치) 충돌 시 묶음 전체에 붙는 접미사
+MOVE_SUFFIX_FIRST = 2
+MOVE_SUFFIX_MAX = 999
+MOVE_RENAME_EXCL = 0x00000004           # macOS <stdio.h> RENAME_EXCL (renamex_np)
+MOVE_PROTECT_RATING = 5                 # ★5 = 보호 (P2)
+BASKET_TOKEN_KEEP = 20                  # meta 에 보관하는 바구니 토큰 수
+
+# ---------------------------------------------------------------- T2: meta · thumbs · quality · candidates
+# 단계 버전: steps 테이블의 ver 가 이 값과 같으면 재실행 때 건너뜀 (올리면 다시 계산)
+STEP_META = "meta"
+STEP_THUMB = "thumb"
+STEP_QUALITY = "quality"
+STEP_VISION = "vision"
+STEP_VERSIONS = {STEP_META: 1, STEP_THUMB: 1, STEP_QUALITY: 1, STEP_VISION: 1}
+
+EXIFTOOL_BATCH = 64                     # exiftool 한 번에 넘기는 파일 수
+EXIF_TAGS = ("DateTimeOriginal", "CreateDate", "OffsetTimeOriginal", "OffsetTime",
+             "GPSLatitude", "GPSLongitude", "Make", "Model", "BurstUUID",
+             "ContentIdentifier", "Orientation", "ImageWidth", "ImageHeight")
+THUMB_JPEG_QUALITY = 85
+QUALITY_GRAY_EDGE = 512                 # 흐림·밝기 계산용 회색 이미지 긴 변
+DARK_PIXEL_MAX = 8                      # 암부 클립 = 이 값 이하 픽셀 비율
+DHASH_BITS = 64
+VISION_TOP_LABELS = 8                   # labels JSON 에 남기는 상위 라벨 수
+
+# 베스트 고르기 (제안): 얼굴 품질·선명도·밝기 가중 합
+BEST_W_FACE = 0.5
+BEST_W_SHARP = 0.35
+BEST_W_BRIGHT = 0.15
+BEST_SHARP_REF = 300.0                  # 라플라시안 분산이 이 값 이상이면 선명도 만점
+BEST_BRIGHT_MID = 120.0
+
+# 스크린샷 휴리스틱(Vision 없을 때): Make 없음 + 화면 비율 + 파일명 패턴
+SCREENSHOT_NAME_RE = r"(screenshot|screen[ _-]?shot|스크린\s?샷|화면\s?캡처|캡처|^img_\d+\.png$)"
+SCREENSHOT_MIN_LABEL = 0.3              # 라벨 점수가 이 이상일 때만 이유로
+SCREENSHOT_LABEL_ALONE = 0.5            # isUtility 가 아니어도 이 이상이면 이유
+SCREENSHOT_HEURISTIC_SCORE = 0.5
+SCREEN_ASPECTS = (19.5 / 9, 2.0, 16 / 9, 4 / 3, 3 / 2, 2.16)   # 세로/가로(긴변/짧은변) 근사
+SCREEN_ASPECT_TOL = 0.06
+
+# 정리된 폴더 (대표 순위): YYYYMMDD_이름/ 또는 _phone/
+CLEAN_FOLDER_RE = r"^\d{8}_.+"
+PHONE_FOLDER = "_phone"
+ALBUMS_FOLDER = "_albums"
+
+CANDIDATE_PAGE = 60
+CANDIDATE_REASONS = ("dup", "similar", "burst", "blurry", "dark", "screenshot", "claude")
+GENERATED_REASONS = ("dup", "similar", "burst", "blurry", "dark", "screenshot")   # rebuild 가 다시 만드는 것 (claude 는 T8)
+PROTECT_RATING = 5
+
+# ---------------------------------------------------------------- T4: 얼굴 (faces.py · §6)
+STEP_FACES = "faces"
+STEP_VERSIONS[STEP_FACES] = 1
+MODELS_DIRNAME = ".models.nosync"       # 워크트리(app_root) 안. insightface root 형식: <여기>/models/buffalo_l/*.onnx
+FACE_MODEL_NAME = "buffalo_l"
+FACE_MODEL_FILES = ("det_10g.onnx", "w600k_r50.onnx")   # 검출·인식 (있어야 model_ready)
+FACE_COREML_CACHE = "coreml-cache"      # <MODELS_DIRNAME>/coreml-cache (onnxruntime ModelCacheDirectory)
+FACE_DET_SIZE = 640
+FACE_CROP_EDGE = 160                    # /face/<id> 크롭 긴 변
+FACE_CROP_PAD = 0.25                    # 크롭 여백(박스 크기 대비)
+FACE_SUGGEST_PAGE_MAX = 500             # people_summary 제안 목록 상한
