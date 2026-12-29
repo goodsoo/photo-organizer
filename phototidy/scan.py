@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Iterator
 
 from . import config
-from .db import TidyDB
+from .db import MOVED_DONE_IDS_SQL, TidyDB
 
 # ---------------------------------------------------------------- 이름 정규화
 
@@ -586,7 +586,7 @@ def scan_into_db(db: TidyDB, root: str, scope: Scope | list[str] | None = None,
             b.tick()
 
         # --- 사라진 행 후보 = 이번에 범위 안에서 안 보인 행 + 이미 gone 인 행
-        moved_ids = {r[0] for r in c.execute("SELECT DISTINCT item_id FROM moves WHERE state='done'")}
+        moved_ids = {r[0] for r in c.execute(MOVED_DONE_IDS_SQL)}      # 숨김 판정과 같은 기준(F16)
         # 이동 도중(intent) 항목만 gone 표시 예외 — 끝나지 않은 이동은 reconcile 이 정리한다(F5).
         # 이동을 마친(done) 항목은 예전처럼 gone=1 — 사람 탭·counts 에서 빠지고, 되돌리기가 gone=0 으로 돌린다.
         intent_ids = {r[0] for r in c.execute("SELECT DISTINCT item_id FROM moves WHERE state='intent'")}

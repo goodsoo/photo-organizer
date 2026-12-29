@@ -1257,12 +1257,17 @@ async function openXmpDialog() {
   try { pv = await api('/api/xmp/preview'); } catch (e) { return showError(e); }
   P.preview = pv;
   paintXmpSlot(true);
-  if (!pv.photos) return;
+  const skipped = pv.skipped || [];
+  if (!pv.photos) {
+    if (skipped.length) showError(new Error(`${n(skipped.length)}장 건너뜀: ${skipped[0].reason}`));
+    return;
+  }
   const d = xmpDialog();
   $('xmpTitle').textContent = `사진 ${n(pv.photos)}장의 xmp 에 이름을 기록합니다`;
   $('xmpBody').innerHTML = `<dl class="kv">${(pv.persons || []).map((p) => `<dt>${esc(p.name)}</dt><dd>${n(p.photos)}장</dd>`).join('')}</dl>
     <p class="small muted" style="margin-top:16px">제안 확인 <span class="tnum">${n(pv.suggest_confirmed)}</span> · 묶음 이름 <span class="tnum">${n(pv.cluster_named)}</span></p>
-    <p class="small muted">이름만 추가합니다. 기록 탭에서 이 묶음을 되돌릴 수 있습니다.</p>`;
+    <p class="small muted">이름만 추가합니다. 기록 탭에서 이 묶음을 되돌릴 수 있습니다.</p>
+    ${skipped.length ? `<p class="small">${n(skipped.length)}장 건너뜀: ${esc(skipped[0].reason)}</p>` : ''}`;
   $('xmpErr').hidden = true;
   $('xmpActions').innerHTML = `<button type="button" class="btn" id="xmpCancel">취소</button>
     <button type="button" class="btn primary" id="xmpOk">${n(pv.photos)}장에 기록</button>`;
@@ -1296,6 +1301,7 @@ async function writeXmp() {
       <dt>새로 만든 사이드카</dt><dd>${n(r.created || 0)}개</dd>
       <dt>충돌</dt><dd>${n(conflicts.length)}${conflicts.length ? ' (xmp 에 이미 다른 이름이 있어 쓰지 않음)' : ''}</dd>
       ${errors.length ? `<dt>실패</dt><dd>${n(errors.length)}장</dd>` : ''}
+      ${(r.skipped || []).length ? `<dt>건너뜀</dt><dd>${n(r.skipped.length)}장 (${esc(r.skipped[0].reason)})</dd>` : ''}
     </dl>`;
   $('xmpActions').innerHTML = `<a class="btn" href="#/history" id="xmpHist">기록 탭에서 되돌리기</a>
     <button type="button" class="btn primary" id="xmpClose">닫기</button>`;

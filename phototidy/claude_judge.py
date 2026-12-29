@@ -19,6 +19,7 @@ from PIL import Image, ImageDraw, ImageFont
 from . import config
 from .candidates import _scope, is_protected
 from .common import ensure_tables
+from .db import MOVED_IDS_SQL
 from .thumbs import thumb_path
 
 _BATCH_RE = re.compile(r"^[0-9A-Za-z_-]{1,64}$")
@@ -64,7 +65,7 @@ def _targets(db, root, scope, reasons, limit) -> list[dict]:
     q = ("SELECT i.id, i.rel, i.qhash, i.rating, i.xmp_ok, i.kind, q.blur, q.bright, q.dark_clip, "
          "COALESCE(d.state,'undecided') AS ds FROM items i LEFT JOIN quality q ON q.item_id=i.id "
          "LEFT JOIN decisions d ON d.item_id=i.id WHERE i.gone=0 AND i.kind='photo' AND "
-         "NOT EXISTS (SELECT 1 FROM moves mv WHERE mv.item_id=i.id AND mv.state='done') ORDER BY i.id")
+         "i.id NOT IN (" + MOVED_IDS_SQL + ") ORDER BY i.id")       # 숨김 판정과 같은 기준(F16)
     rs: dict[int, dict[str, float]] = {}
     for r in db.conn().execute("SELECT item_id, reason, score FROM reasons"):
         rs.setdefault(r["item_id"], {})[r["reason"]] = r["score"]
@@ -233,7 +234,7 @@ def import_verdicts(db, root, batch: str, verdicts_path) -> dict:
             if row["qhash"] != cell["qhash"]:
                 rejected.append({"sheet": v["sheet"], "n": v["n"], "why": "파일이 export 이후 바뀜(qhash 불일치)"})
                 continue
-            moved = c.execute("SELECT 1 FROM moves WHERE item_id=? AND state='done'", (cell["item_id"],)).fetchone()
+            moved = c.execute("SELECT 1 FROM (" + MOVED_IDS_SQL + ") WHERE item_id=?", (cell["item_id"],)).fetchone()
             if moved:
                 rejected.append({"sheet": v["sheet"], "n": v["n"], "why": "항목이 사라졌거나 옮겨짐"})
                 continue

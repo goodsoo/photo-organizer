@@ -722,17 +722,36 @@ def face_crop(db, root, face_id: int, image_for=None) -> bytes:
 # ====================================================================== xmp 기록
 
 
-def _write_targets(db, scope) -> dict[int, list]:
-    """xmp 에 아직 안 쓴 사용자 확정 얼굴(source=manual) — moves intent/done·gone 항목 제외. {item_id: [rows]}."""
+XMP_IN_TRASH_REASON = f"원래 xmp 가 아직 {config.TRASH_DIRNAME} 에 있어요. 기록 탭에서 먼저 되돌리기"
+
+
+def _xmp_in_trash_ids(c) -> set[int]:
+    """F16: xmp 동반의 moves done 행이 남은 항목(원래 사이드카가 아직 휴지 쪽) — 새 사이드카를 만들면 되돌릴 때 갈라진다."""
+    return {r[0] for r in c.execute("SELECT DISTINCT item_id FROM moves WHERE state='done' AND lower(src) LIKE ?",
+                                    ("%" + config.XMP_EXT,))}
+
+
+def _write_targets(db, scope, skipped: list | None = None) -> dict[int, list]:
+    """xmp 에 아직 안 쓴 사용자 확정 얼굴(source=manual) — moves intent/done·gone 항목 제외. {item_id: [rows]}.
+    원래 xmp 가 아직 휴지 쪽에 있는 항목도 건너뛰고 skipped 에 [{item_id, rel, reason}] 로 남긴다(F16)."""
     ensure_tables(db)
     c = db.conn()
     ids = _scope_ids(db, scope)
     moved = _moved_ids(c)
+    xmp_trash = _xmp_in_trash_ids(c)
     out: dict[int, list] = {}
+    seen_skip: set[int] = set()
     for r in c.execute("SELECT f.id, f.item_id, f.box, f.person_id, p.name, m.via FROM faces f "
                        "JOIN persons p ON p.id=f.person_id LEFT JOIN face_meta m ON m.face_id=f.id "
                        "WHERE f.state='confirmed' AND f.source='manual' AND m.written_batch IS NULL ORDER BY f.id"):
         if r["item_id"] in ids and r["item_id"] not in moved:
+            if r["item_id"] in xmp_trash:
+                if skipped is not None and r["item_id"] not in seen_skip:
+                    seen_skip.add(r["item_id"])
+                    it = c.execute("SELECT rel FROM items WHERE id=?", (r["item_id"],)).fetchone()
+                    skipped.append({"item_id": r["item_id"], "rel": it["rel"] if it else None,
+                                    "reason": XMP_IN_TRASH_REASON})
+                continue
             out.setdefault(r["item_id"], []).append(r)
     return out
 
@@ -740,7 +759,8 @@ def _write_targets(db, scope) -> dict[int, list]:
 def xmp_preview(db, scope=None) -> dict:
     """xmp 기록 전 요약: persons=[{person_id,name,photos}], suggest_confirmed(제안 확인 N), cluster_named(묶음 이름 N),
     photos(대상 사진 수). moves done·gone 항목은 빠진다."""
-    tg = _write_targets(db, scope)
+    skipped: list[dict] = []
+    tg = _write_targets(db, scope, skipped)
     per: dict[int, dict] = {}
     sug = clu = 0
     for iid, rows in tg.items():
@@ -753,7 +773,8 @@ def xmp_preview(db, scope=None) -> dict:
                 clu += 1
     persons = sorted(({"person_id": p["person_id"], "name": p["name"], "photos": len(p["photos"])}
                       for p in per.values()), key=lambda x: (-x["photos"], x["name"]))
-    return {"persons": persons, "suggest_confirmed": sug, "cluster_named": clu, "photos": len(tg)}
+    return {"persons": persons, "suggest_confirmed": sug, "cluster_named": clu, "photos": len(tg),
+            "skipped": skipped}
 
 
 def _new_batch() -> str:
@@ -767,11 +788,12 @@ def backup_dir(root, batch: str) -> Path:
 def xmp_write_batch(db, root, scope=None) -> dict:
     """확정 이름을 사이드카에 기록(P4: xmp.plan_write/apply_write — 백업·추가만·보존 검증).
     Orientation≠1 은 PersonInImage 만(xmp.plan_write 가 처리). 반환 {batch, written, created, conflicts[], errors[]}."""
-    tg = _write_targets(db, scope)
+    skipped: list[dict] = []
+    tg = _write_targets(db, scope, skipped)
     batch = _new_batch()
     bdir = backup_dir(root, batch)
     c = db.conn()
-    res = {"batch": batch, "written": 0, "created": 0, "conflicts": [], "errors": []}
+    res = {"batch": batch, "written": 0, "created": 0, "conflicts": [], "errors": [], "skipped": skipped}
     with db.transaction():
         c.execute("INSERT INTO xmp_batches(batch, at, state) VALUES(?,?,'writing')", (batch, _now()))
     for iid, rows in tg.items():

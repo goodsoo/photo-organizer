@@ -921,6 +921,11 @@ def _restore_left_companions(db: TidyDB, root: str, keys: set[tuple[str, int]], 
                 moved.append((r, t))
         except OSError as e:
             err = e
+        for d in {os.path.dirname(_abs(root, t)) or root for _, t in moved}:
+            fullfsync_dir(d)                                 # F16: 옮긴 결과(디렉터리 엔트리)를 디스크에
+        for r, t in moved:
+            if t != r["src"]:                                # F16: 같은 이름 때문에 (tidy-N) — 대표와 짝 이름이 갈라짐
+                warnings.append(f"짝 이름이 갈라짐: 원래 {r['src']} → {t}, 이름 확인")
         if moved:
             with db.transaction() as tx:
                 for r, t in moved:
@@ -1024,6 +1029,16 @@ def _manifest_mtimes(mpath: Path) -> dict:
         return {}
     return {f["dst"]: f["mtime"] for b in man.get("bundles", []) for f in b.get("files", [])
             if isinstance(f.get("mtime"), int)}
+
+
+def _same_size(p: str, want) -> bool:
+    """want 가 없으면(기록 없음) True. 휴지 쪽 파일이 기록과 크기가 다르면 우리 파일로 보지 않는다(F15 A)."""
+    if want is None:
+        return True
+    try:
+        return os.stat(p).st_size == int(want)
+    except OSError:
+        return False
 
 
 def _same_mtime(p: str, want) -> bool:
@@ -1201,10 +1216,9 @@ def reconcile(db: TidyDB, root) -> list[dict]:
     mtimes: dict[str, dict] = {}
     hits: list[tuple] = []                                   # (row, restored_to, via, is_rep)
     orphans: list = []
+    stuck: set[tuple[str, int]] = set()                     # F16: 대표는 undone, 동반은 휴지 쪽에 그대로(done)
     emptied: dict[str, int] = {}
     for r in rows:
-        if os.path.lexists(_abs(root, r["dst"])):
-            continue
         b = r["batch"]
         if b not in infos:
             infos[b] = _manifest_file_info(manifest_path(root, b))
@@ -1213,6 +1227,11 @@ def reconcile(db: TidyDB, root) -> list[dict]:
         role = roles.get(r["dst"])
         is_rep = (role == "rep") if role else (
             r["item_rel_nfc"] is not None and ckey(r["src"]) == ckey(r["item_rel_nfc"]))
+        if os.path.lexists(_abs(root, r["dst"])):
+            # F16: 옛 DB·되돌리기 실패(B3)로 대표만 undone 인 묶음 → 동반도 원위치로. 크기가 다르면(F15 A) 건드리지 않음
+            if not is_rep and _rep_undone(c, b, r["item_id"], roles) and _same_size(_abs(root, r["dst"]), sizes.get(r["dst"])):
+                stuck.add((b, r["item_id"]))
+            continue
         size = sizes.get(r["dst"])
         mt = mtimes[b].get(r["dst"])
         cp = None
@@ -1246,8 +1265,8 @@ def reconcile(db: TidyDB, root) -> list[dict]:
                 _close_left_behind(tx, root, r["item_id"], r["batch"], now, warns0, {r["dst"]})
         for w in warns0:
             out.append({"kind": "companion_left_behind", "level": "warn", "message": w})
+    warns: list[str] = []
     if hits:
-        warns: list[str] = []
         with db.transaction() as tx:
             for r, to, _, is_rep in hits:
                 tx.execute("UPDATE moves SET state='undone', at=? WHERE id=?", (now, r["id"]))
@@ -1261,8 +1280,7 @@ def reconcile(db: TidyDB, root) -> list[dict]:
                     k = _close_left_behind(tx, root, r["item_id"], r["batch"], now, warns)
                     if k:
                         emptied[r["batch"]] = max(0, emptied.get(r["batch"], 0) - k)
-        _restore_left_companions(db, root, {(r["batch"], r["item_id"]) for r, _, _, is_rep in hits if is_rep},
-                                 now, warns)
+        stuck |= {(r["batch"], r["item_id"]) for r, _, _, is_rep in hits if is_rep}
         counts: dict[tuple[str, str], int] = {}
         for r, _, via, _ in hits:
             counts[(r["batch"], via)] = counts.get((r["batch"], via), 0) + 1
@@ -1273,10 +1291,12 @@ def reconcile(db: TidyDB, root) -> list[dict]:
             else:
                 out.append({"kind": "restored_detected", "level": "info", "batch": b, "count": n,
                             "message": "휴지 쪽엔 없고 원위치에 같은 크기 파일이 있음, 되돌려진 것으로 보고 미결정으로"})
-        for w in warns:
-            kind = ("companion_left_behind" if w.startswith("동반 파일이")
-                    else "companion_still_in_trash" if w.startswith("동반 파일(") else "rel_update_failed")
-            out.append({"kind": kind, "level": "warn", "message": w})
+    _restore_left_companions(db, root, stuck, now, warns)
+    for w in warns:
+        kind = ("companion_left_behind" if w.startswith("동반 파일이")
+                else "companion_still_in_trash" if w.startswith("동반 파일(")
+                else "companion_restored_renamed" if w.startswith("짝 이름이 갈라짐") else "rel_update_failed")
+        out.append({"kind": kind, "level": "warn", "message": w})
     for b, n in sorted(emptied.items()):
         if not n:
             continue
