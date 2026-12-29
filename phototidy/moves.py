@@ -810,8 +810,14 @@ def _restore_bundles(root: str, bundles: list[dict], res: UndoResult, mpath: Pat
             res.missing.append({"item_id": b["item_id"], "dst": f["dst"], "src": f["src"]})
         rep_missing = [f for f in missing if f.get("role") == "rep"]
         if rep_missing:
-            res.warnings.append(
-                f"대표 파일이 휴지 쪽에 없어 이 묶음은 되돌리지 않음(결정 유지): {rep_missing[0]['dst']}")
+            left = [f["dst"] for f in b["files"] if f.get("role") != "rep" and os.path.lexists(_abs(root, f["dst"]))]
+            if left:                                       # F18: 남은 동반 경로를 알려 줘야 비우기 전에 옮길 수 있다
+                res.warnings.append(
+                    f"대표 사진이 {config.TRASH_DIRNAME} 에 없어 되돌리지 않음(대표 파일: {rep_missing[0]['dst']}). "
+                    f"아직 남은 파일: {', '.join(left)}")
+            else:
+                res.warnings.append(
+                    f"대표 파일이 휴지 쪽에 없어 이 묶음은 되돌리지 않음(결정 유지): {rep_missing[0]['dst']}")
             continue
         if not present:
             continue
@@ -1262,6 +1268,14 @@ def reconcile(db: TidyDB, root) -> list[dict]:
             hits.append((r, hit[0], hit[1], is_rep))
         elif not is_rep and _rep_undone(c, r["batch"], r["item_id"], roles):
             orphans.append(r)                                # F14: 예전에 대표만 되돌려져 남은 동반 행
+        elif is_rep and (left := [m["dst"] for m in c.execute(
+                "SELECT dst FROM moves WHERE batch=? AND item_id=? AND state='done' AND id<>?",
+                (b, r["item_id"], r["id"])) if os.path.lexists(_abs(root, m["dst"]))]):
+            # F18: 사진만 휴지 쪽에서 다른 폴더로 꺼냄 — 동반(xmp·MOV)이 남았는데 "비움"이라 하면 비울 때 사라진다
+            out.append({"kind": "companion_left_behind_rep_missing", "level": "warn", "batch": b,
+                        "item_id": r["item_id"], "files": [{"src": r["src"], "dst": d} for d in left],
+                        "message": f"사진이 {config.TRASH_DIRNAME} 에서 다른 곳으로 옮겨졌는데 함께 옮겼던 파일이 "
+                                   f"아직 {config.TRASH_DIRNAME} 에 있어요: {', '.join(left)}. 비우기 전에 사진 옆으로 옮기세요."})
         else:
             emptied[b] = emptied.get(b, 0) + 1
     if orphans:
