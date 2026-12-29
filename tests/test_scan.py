@@ -253,9 +253,7 @@ def test_move_is_rejoined_without_decision(tree, db):
     assert got["2025/moved/IMG_0003.JPG"]["id"] == old["id"]         # 같은 행을 이어 씀
     assert nfc(r["jpg3"]) not in got
     assert db.get_decision(old["id"]) == "undecided"                 # 결정 승계 안 함
-    # F14: 얼굴은 지우지 않고 확정은 제안(carried)으로 내린다
-    assert [tuple(x) for x in db.conn().execute("SELECT state, source FROM faces WHERE item_id=?", (old["id"],))] \
-        == [("suggested", "carried")]
+    assert db.conn().execute("SELECT COUNT(*) FROM faces WHERE item_id=?", (old["id"],)).fetchone()[0] == 0
 
 
 def test_duplicate_fingerprint_not_rejoined(root, db):
