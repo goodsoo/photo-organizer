@@ -861,6 +861,38 @@ def _restore_bundles(root: str, bundles: list[dict], res: UndoResult, mpath: Pat
     return done_records, entry_id
 
 
+def _close_left_behind(tx, root: str, item_id: int, batch: str, now: int, warnings: list[str],
+                       dsts: set[str] | None = None) -> int:
+    """대표가 원위치로 돌아왔는데 휴지 쪽에 없는(또는 다른 파일이 된) 동반 파일의 moves 행을 닫는다(F14).
+
+    닫지 않으면 그 항목이 moves done 으로 남아 후보·바구니·xmp 쓰기에서 영영 빠진다.
+    dsts 가 주어지면 그 dst 만, 없으면 이 묶음·항목의 done 행 중 dst 가 휴지 쪽에 없는 것.
+    """
+    rows = tx.execute("SELECT id, dst FROM moves WHERE batch=? AND item_id=? AND state='done'",
+                      (batch, item_id)).fetchall()
+    n = 0
+    for r in rows:
+        if dsts is not None:
+            if r["dst"] not in dsts:
+                continue
+        elif os.path.lexists(_abs(root, r["dst"])):
+            continue
+        tx.execute("UPDATE moves SET state='undone', at=? WHERE id=?", (now, r["id"]))
+        warnings.append(f"동반 파일이 휴지 쪽에 없어 함께 되돌리지 못함(사진은 되돌림): {r['dst']}")
+        n += 1
+    return n
+
+
+def _rep_undone(c, batch: str, item_id: int, roles: dict) -> bool:
+    """이 묶음·항목의 대표 행이 이미 undone 인가(대표만 되돌려지고 동반 행이 done 으로 남은 옛 상태 감지)."""
+    for m in c.execute("SELECT m.src, m.dst, i.rel_nfc FROM moves m LEFT JOIN items i ON i.id=m.item_id "
+                       "WHERE m.batch=? AND m.item_id=? AND m.state='undone'", (batch, item_id)):
+        role = roles.get(m["dst"])
+        if role == "rep" or (role is None and m["rel_nfc"] is not None and ckey(m["src"]) == ckey(m["rel_nfc"])):
+            return True
+    return False
+
+
 def _prune_empty_trash_dirs(root: str, records: list[dict]) -> None:
     """되돌린 파일이 있던 `_삭제예정/` 안 폴더 중 빈 것만 지운다(os.rmdir — 비어 있을 때만 성공).
     휴지 폴더 자체와 `.batches` 는 남긴다(F4)."""
@@ -1006,6 +1038,9 @@ def undo_batch(db: TidyDB, root, batch: str) -> UndoResult:
             _reset_undecided(tx, rec["item_id"], now)
             tx.execute("UPDATE items SET gone=0 WHERE id=?", (rec["item_id"],))   # 되돌린 항목은 다시 보임(F4)
             _apply_restored_rel(tx, rec["item_id"], rec["files"], res.warnings)
+            left = {m["dst"] for m in res.missing if m["item_id"] == rec["item_id"]}
+            if left:
+                _close_left_behind(tx, root, rec["item_id"], batch, now, res.warnings, left)
     db.fullfsync()
     if records or entry_id:
         try:
@@ -1119,6 +1154,7 @@ def reconcile(db: TidyDB, root) -> list[dict]:
     infos: dict[str, tuple[dict, dict, dict]] = {}
     mtimes: dict[str, dict] = {}
     hits: list[tuple] = []                                   # (row, restored_to, via, is_rep)
+    orphans: list = []
     emptied: dict[str, int] = {}
     for r in rows:
         if os.path.lexists(_abs(root, r["dst"])):
@@ -1153,8 +1189,17 @@ def reconcile(db: TidyDB, root) -> list[dict]:
                     continue
         if hit:
             hits.append((r, hit[0], hit[1], is_rep))
+        elif not is_rep and _rep_undone(c, r["batch"], r["item_id"], roles):
+            orphans.append(r)                                # F14: 예전에 대표만 되돌려져 남은 동반 행
         else:
             emptied[b] = emptied.get(b, 0) + 1
+    if orphans:
+        warns0: list[str] = []
+        with db.transaction() as tx:
+            for r in orphans:
+                _close_left_behind(tx, root, r["item_id"], r["batch"], now, warns0, {r["dst"]})
+        for w in warns0:
+            out.append({"kind": "companion_left_behind", "level": "warn", "message": w})
     if hits:
         warns: list[str] = []
         with db.transaction() as tx:
@@ -1164,6 +1209,12 @@ def reconcile(db: TidyDB, root) -> list[dict]:
                     _reset_undecided(tx, r["item_id"], now)
                     tx.execute("UPDATE items SET gone=0 WHERE id=?", (r["item_id"],))
                 _apply_restored_rel(tx, r["item_id"], [{"src": r["src"], "restored_to": to}], warns)
+            # F14: 대표가 돌아온 묶음의 남은 동반 행(휴지 쪽에 없음)도 닫는다 — 안 그러면 항목이 영구히 숨는다
+            for r, _, _, is_rep in hits:
+                if is_rep:
+                    k = _close_left_behind(tx, root, r["item_id"], r["batch"], now, warns)
+                    if k:
+                        emptied[r["batch"]] = max(0, emptied.get(r["batch"], 0) - k)
         counts: dict[tuple[str, str], int] = {}
         for r, _, via, _ in hits:
             counts[(r["batch"], via)] = counts.get((r["batch"], via), 0) + 1
@@ -1175,8 +1226,11 @@ def reconcile(db: TidyDB, root) -> list[dict]:
                 out.append({"kind": "restored_detected", "level": "info", "batch": b, "count": n,
                             "message": "휴지 쪽엔 없고 원위치에 같은 크기 파일이 있음, 되돌려진 것으로 보고 미결정으로"})
         for w in warns:
-            out.append({"kind": "rel_update_failed", "level": "warn", "message": w})
+            kind = "companion_left_behind" if w.startswith("동반 파일이") else "rel_update_failed"
+            out.append({"kind": kind, "level": "warn", "message": w})
     for b, n in sorted(emptied.items()):
+        if not n:
+            continue
         out.append({"kind": "emptied", "level": "info", "batch": b, "count": n,
                     "message": "캡틴이 비움(휴지 쪽에 없음), 오류 아님"})
     db.fullfsync()

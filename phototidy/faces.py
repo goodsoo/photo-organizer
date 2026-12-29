@@ -313,11 +313,13 @@ def detect_faces(db, root, item_ids: Iterable[int] | None, engine,
             # 지워질 얼굴의 사용자 판단(묶음에서 뺌=rejected · "이 사람 아님"=face_rejects)은 같은 자리
             # (박스 IoU ≥ 0.5) 새 얼굴로 이월한다(F4) — 재검출해도 뺀 얼굴이 다시 묶이거나 제안되지 않게.
             old_faces = []
-            for x in c.execute("SELECT id, box, state FROM faces WHERE item_id=? AND state!='confirmed'", (iid,)):
+            for x in c.execute("SELECT id, box, state, person_id, (state='suggested' AND source=?) AS carried "
+                               "FROM faces WHERE item_id=? AND state!='confirmed'",
+                               (config.FACE_SOURCE_CARRIED, iid)).fetchall():
                 rj = [y[0] for y in c.execute("SELECT person_id FROM face_rejects WHERE face_id=?", (x["id"],))]
-                if x["state"] == "rejected" or rj:
+                if x["state"] == "rejected" or rj or x["carried"]:
                     old_faces.append({"box": _box(x["box"]), "rejected": x["state"] == "rejected", "rejects": rj,
-                                      "used": False})
+                                      "person": x["person_id"] if x["carried"] else None, "used": False})
             c.execute("DELETE FROM face_meta WHERE face_id IN "
                       "(SELECT id FROM faces WHERE item_id=? AND state!='confirmed')", (iid,))
             c.execute("DELETE FROM face_rejects WHERE face_id IN "
@@ -339,10 +341,13 @@ def detect_faces(db, root, item_ids: Iterable[int] | None, engine,
                 if prev is not None:
                     prev["used"] = True
                 state = "rejected" if prev is not None and prev["rejected"] else "unknown"
+                person, source = None, "auto"
+                if prev is not None and prev["person"] is not None:      # 이어 붙임에서 내린 인물 제안(F14) 이월
+                    state, person, source = "suggested", prev["person"], config.FACE_SOURCE_CARRIED
                 fid = c.execute("INSERT INTO faces(item_id, box, det, emb, person_id, source, state, cluster) "
-                                "VALUES(?,?,?,?,NULL,'auto',?,NULL)",
+                                "VALUES(?,?,?,?,?,?,?,NULL)",
                                 (iid, json.dumps([round(v, 6) for v in box]), det,
-                                 np.asarray(emb, dtype=np.float32).tobytes(), state)).lastrowid
+                                 np.asarray(emb, dtype=np.float32).tobytes(), person, source, state)).lastrowid
                 if prev is not None:
                     c.executemany("INSERT OR IGNORE INTO face_rejects(face_id, person_id) VALUES(?,?)",
                                   [(fid, pid) for pid in prev["rejects"]])
@@ -481,7 +486,8 @@ def match_faces(db) -> dict:
     c = db.conn()
     out = {"suggested": 0, "persons": 0}
     with db.transaction():
-        c.execute("UPDATE faces SET state='unknown', person_id=NULL WHERE state='suggested'")
+        c.execute("UPDATE faces SET state='unknown', person_id=NULL WHERE state='suggested' AND source!=?",
+                  (config.FACE_SOURCE_CARRIED,))         # 이어 붙임에서 내린 제안(F14)은 유지
         c.execute("UPDATE face_meta SET score=NULL WHERE face_id IN (SELECT id FROM faces WHERE state='unknown')")
         pids, ex = _exemplar_matrix(c)
         out["persons"] = len(pids)

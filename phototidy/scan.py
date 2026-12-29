@@ -516,7 +516,7 @@ def scan_into_db(db: TidyDB, root: str, scope: Scope | list[str] | None = None,
 
     - rel_nfc 같으면 (size, mtime) 으로 변경 판단, 안 바뀌면 qhash 재계산 안 함.
     - 범위 안에서 안 보이는 행은 gone=1.
-    - 새로 보인 파일이 사라진 행과 (size, qhash) 가 **유일하게** 맞을 때만 이어 붙임(결정·얼굴은 승계 안 함, §12.3).
+    - 새로 보인 파일이 사라진 행과 (size, qhash) 가 **유일하게** 맞을 때만 이어 붙임(결정은 승계 안 함 §12.3, 확정 인물은 제안으로 내려 남김 F14).
       여럿이면 새 항목 + 경고.
     """
     if not isinstance(scope, Scope):
@@ -624,9 +624,11 @@ def scan_into_db(db: TidyDB, root: str, scope: Scope | list[str] | None = None,
                 c.execute("UPDATE items SET rel=?, rel_nfc=?, folder=?, size=?, mtime=?, qhash=?, ext=?, kind=?, "
                           "gone=0, last_seen=? WHERE id=?",
                           (rep.rel, rep.rel_nfc, rep.folder, rep.size, rep.mtime, qh, rep.ext, g.kind, now, old["id"]))
-                # 결정·얼굴은 이어받지 않는다 (이름은 xmp 에 있으면 다시 읽힘)
+                # 결정은 이어받지 않는다. 얼굴은 남기되 확정 인물은 제안(source=carried)으로 내린다(F14) —
+                # 폴더 이름만 바꿔도 붙인 이름이 사라지지 않게, 캡틴이 다시 "맞음"을 눌러 확정.
                 c.execute("DELETE FROM decisions WHERE item_id=?", (old["id"],))
-                c.execute("DELETE FROM faces WHERE item_id=?", (old["id"],))
+                c.execute("UPDATE faces SET state='suggested', source=?, cluster=NULL "
+                          "WHERE item_id=? AND state='confirmed'", (config.FACE_SOURCE_CARRIED, old["id"]))
                 c.execute("DELETE FROM reasons WHERE item_id=?", (old["id"],))
                 summary.rejoined.append((old["rel"], rep.rel))
                 item_of_group[id(g)] = old["id"]
