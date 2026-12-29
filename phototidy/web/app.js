@@ -42,7 +42,7 @@ const base = (rel) => rel.split('/').pop();
 const dir = (rel) => rel.split('/').slice(0, -1).join('/');
 
 const REASON_NAME = {
-  dup: '완전중복', similar: '비슷한 사진', burst: '연사', blur: '흐림', dark: '어두움',
+  dup: '완전중복', similar: '비슷한 사진', burst: '연사', blurry: '흐림', blur: '흐림', dark: '어두움',
   screenshot: '스크린샷·문서', claude: 'Claude 판단',
 };
 const STEP_NAME = { scan: '스캔', meta: '촬영 정보', thumbs: '썸네일', quality: '품질·장면', faces: '얼굴', model: '얼굴 모델 받기' };
@@ -74,7 +74,7 @@ async function api(path, body) {
     throw new ApiError(0, { error: { code: 'server_down', message: '앱 서버에 연결할 수 없습니다' } });
   }
   serverDown = false;
-  tokenBad = res.status === 403;
+  tokenBad = res.status === 401;
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new ApiError(res.status, data);
   return data;
@@ -234,7 +234,13 @@ async function renderPicker() {
   $('upBtn')?.addEventListener('click', () => { browsePath = d.parent; renderPicker(); });
   $('pickBtn').addEventListener('click', async () => {
     try {
-      await api('/api/root', { path: d.path });
+      try {
+        await api('/api/root', { path: d.path });
+      } catch (e) {
+        // /Volumes 밖·다른 맥 LOCK 은 확인 한 번 뒤 다시 (P9)
+        if (e.code !== 'needs_confirm' || !confirm(`${e.message}\n\n그래도 이 폴더로 시작할까요?`)) throw e;
+        await api('/api/root', { path: d.path, confirm: true });
+      }
       S = await api('/api/state');
       renderTop();
       renderRootFixed();
@@ -336,8 +342,10 @@ function updateStartLive() {
 
 // ================= 정리 후보 =================
 const C = {
-  reason: null, page: 1, data: null, groups: new Map(), cells: [], sel: -1, basket: null, lastBatch: null,
+  reason: null, page: 1, data: null, groups: new Map(), cells: [], sel: -1, basket: null, lastBatch: null, seq: 0,
 };
+// 일괄 대상: 미결정 + 보호 아님 + 일괄 제외(이름 얼굴·xmp 정보·이 사본에만 정보) 아님 — 서버도 같은 규칙으로 거른다
+const bulkable = (it) => it.decision === 'none' && !it.protected && !it.no_bulk;
 
 function readCleanupHash() {
   const q = new URLSearchParams(location.hash.split('?')[1] || '');
@@ -355,14 +363,16 @@ async function renderCleanup() {
       <div class="cleanup"><ul class="reasons" id="reasonList"></ul><section id="candBody"><p class="loading">후보를 불러오는 중</p></section></div>`;
   }
   refreshBasket();
+  const seq = ++C.seq; // 늦게 온 응답(이전 이유·페이지)은 버린다
   let d;
   try {
     d = await api(`/api/candidates?reason=${encodeURIComponent(C.reason || '')}&page=${C.page}`);
   } catch (e) {
+    if (seq !== C.seq) return;
     $('candBody').innerHTML = `<p class="err">${esc(e.message)}</p>`;
     return;
   }
-  if (route !== 'cleanup') return;
+  if (route !== 'cleanup' || seq !== C.seq) return;
   C.data = d;
   C.reason = d.reason || C.reason || d.reasons?.[0]?.reason;
   C.page = d.page;
@@ -372,6 +382,7 @@ async function renderCleanup() {
   if (GROUP_REASONS.has(C.reason) && gids.length) {
     $('candBody').innerHTML = '<p class="loading">묶음을 불러오는 중</p>';
     const res = await Promise.allSettled(gids.map((g) => api(`/api/groups/${g}`)));
+    if (seq !== C.seq || route !== 'cleanup') return;
     res.forEach((r, k) => { if (r.status === 'fulfilled') C.groups.set(gids[k], r.value); });
   }
   renderCandBody();
@@ -379,7 +390,7 @@ async function renderCleanup() {
 
 function renderReasons() {
   const d = C.data;
-  const order = ['dup', 'similar', 'burst', 'blur', 'dark', 'screenshot', 'claude'];
+  const order = ['dup', 'similar', 'burst', 'blurry', 'blur', 'dark', 'screenshot', 'claude'];
   const list = [...d.reasons].sort((a, b) => order.indexOf(a.reason) - order.indexOf(b.reason));
   $('reasonList').innerHTML = list.map((r) => `<li><a href="#/cleanup?reason=${r.reason}&page=1" class="${r.count ? '' : 'zero'}" ${r.reason === C.reason ? 'aria-current="true"' : ''}><span>${esc(REASON_NAME[r.reason] || r.reason)}</span><span class="tnum">${n(r.count)}</span></a></li>`).join('');
 }
@@ -405,7 +416,7 @@ function renderCandBody() {
       <button type="button" class="btn quiet small" id="prevPg" ${d.page <= 1 ? 'disabled' : ''}>이전</button>
       <span>${n(d.page)} / ${n(d.pages)}쪽</span>
       <button type="button" class="btn quiet small" id="nextPg" ${d.page >= d.pages ? 'disabled' : ''}>다음</button></div>` : '';
-  const bulk = d.sure ? `<div class="bulk"><button type="button" class="btn quiet small" id="bulkBtn">이 페이지 미결정 전부 버림</button></div>` : '';
+  const bulk = d.sure ? `<div class="bulk"><button type="button" class="btn quiet small" id="bulkBtn"></button></div>` : '';
   body.innerHTML = `<div class="cand-head"><h1>${esc(name)} <span class="tnum">${n(total)}장</span></h1>
       ${sr ? `<span class="muted tnum">점수 ${sr[1] === sr[0] ? sr[0].toFixed(2) : `${sr[1].toFixed(2)} ~ ${sr[0].toFixed(2)}`}</span>` : ''}<span class="sp"></span>${pager}</div>
     ${bulk}<div id="candGrid" class="${GROUP_REASONS.has(C.reason) ? 'groups' : ''}"></div>`;
@@ -426,7 +437,16 @@ function renderCandBody() {
   } else {
     grid.append(gridOf(d.items));
   }
+  paintBulk();
   if (C.cells.length) select(0, false);
+}
+
+function paintBulk() {
+  const b = $('bulkBtn');
+  if (!b || !C.data) return;
+  const k = C.data.items.filter(bulkable).length;
+  b.textContent = `이 페이지 미결정 ${n(k)}장 버림`;
+  b.disabled = !k;
 }
 
 function gridOf(items, group) {
@@ -501,36 +521,45 @@ function allCellsFor(id) {
   return C.cells.filter((c) => c.it.id === id);
 }
 
-async function decide(items, state) {
-  const prev = items.map((it) => [it, it.decision]);
-  items.forEach((it) => { it.decision = state; allCellsFor(it.id).forEach(paintCell); });
+// 같은 id 가 묶음·목록 양쪽에 있을 수 있어 화면의 모든 사본을 같이 바꾼다
+function setDecision(id, state) {
+  for (const c of allCellsFor(id)) { c.it.decision = state; paintCell(c); }
+}
+
+// 낙관적 반영 → 서버가 실제로 바꾼 ids 로 맞춤(보호·일괄 제외 등으로 빠진 건 원래대로)
+async function decideCall(items, state, path, body) {
+  const prev = new Map(items.map((it) => [it.id, it.decision]));
+  items.forEach((it) => { it.decision = state; setDecision(it.id, state); });
   if ($('loupe').open) fillLoupe();
   clearDone();
   try {
-    await api('/api/decide', { ids: items.map((it) => it.id), state });
+    const r = await api(path, body);
+    const ok = new Set(r.ids ?? [...prev.keys()]);
+    for (const [id, d] of prev) if (!ok.has(id)) setDecision(id, d);
+    for (const id of ok) setDecision(id, state);
+    const skipped = prev.size - [...prev.keys()].filter((id) => ok.has(id)).length;
+    if (skipped && body.bulk !== undefined) showError(new Error(`${n(skipped)}장은 보호·인물 정보 때문에 일괄에서 빠졌습니다.`));
   } catch (e) {
-    prev.forEach(([it, d]) => { it.decision = d; allCellsFor(it.id).forEach(paintCell); });
+    for (const [id, d] of prev) setDecision(id, d);
     showError(new Error(`결정을 저장하지 못했습니다. ${e.message}`));
   }
+  if ($('loupe').open) fillLoupe();
+  paintBulk();
   refreshBasket();
 }
 
-async function decideGroup(grp) {
-  const targets = grp.members.filter((m) => m.id !== grp.best && m.decision === 'none');
-  targets.forEach((m) => { m.decision = 'drop'; allCellsFor(m.id).forEach(paintCell); });
-  clearDone();
-  try {
-    await api('/api/decide-group', { group_id: grp.id ?? grp.members[0]?.group_id });
-  } catch (e) {
-    targets.forEach((m) => { m.decision = 'none'; allCellsFor(m.id).forEach(paintCell); });
-    showError(new Error(`제안대로 표시하지 못했습니다. ${e.message}`));
-  }
-  refreshBasket();
+function decide(items, state) {
+  return decideCall(items, state, '/api/decide', { ids: items.map((it) => it.id), state });
+}
+
+function decideGroup(grp) {
+  const targets = grp.members.filter((m) => m.id !== grp.best && bulkable(m));
+  return decideCall(targets, 'drop', '/api/decide-group', { group_id: grp.id ?? grp.members[0]?.group_id, bulk: true });
 }
 
 function bulkDrop() {
-  const items = C.data.items.filter((it) => it.decision === 'none' && !it.protected);
-  if (items.length) decide(items, 'drop');
+  const items = C.data.items.filter(bulkable);
+  if (items.length) decideCall(items, 'drop', '/api/decide', { ids: items.map((it) => it.id), state: 'drop', bulk: true });
 }
 
 // ---------- 바구니 ----------
@@ -567,6 +596,7 @@ $('moveBtn').addEventListener('click', async () => {
   if (b.edited_count) rows.push(['편집본 포함', `${n(b.edited_count)}개`]);
   if (b.named_faces) rows.push(['이름 붙은 얼굴 있는 사진', `${n(b.named_faces)}장`]);
   if (b.info_only_here_count) rows.push(['이 사본에만 인물·위치 정보', `${n(b.info_only_here_count)}장`]);
+  if (b.all_members_dropped_groups) rows.push(['묶음 전원 버림', `${n(b.all_members_dropped_groups)}묶음 — 남는 사진이 없어 이 묶음은 옮기지 않습니다`]);
   if (b.protected_skipped) rows.push(['보호돼 빠진 사진', `${n(b.protected_skipped)}장 (★5·xmp 읽기 실패)`]);
   $('confirmRows').innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('');
   $('confirmOk').textContent = `${n(b.count)}장 옮기기`;
@@ -653,21 +683,23 @@ document.addEventListener('keydown', (e) => {
   if (t instanceof HTMLElement && (t.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName))) return;
   const cell = C.cells[C.sel];
   const k = e.key;
-  if (k === ' ') {
+  const code = e.code; // 물리 키 — 한글 자판(ㅌ·ㄴ…)에서도 같은 키
+  if (k === ' ' || code === 'Space') {
+    if (t instanceof HTMLElement && (t.tagName === 'BUTTON' || t.tagName === 'A')) return; // 버튼 누르기는 통과
     e.preventDefault();
     if ($('loupe').open) closeLoupe(); else openLoupe();
   } else if (k === 'Escape' && $('loupe').open) {
     e.preventDefault();
     closeLoupe();
-  } else if (k === 'x' || k === 'X') {
+  } else if (code === 'KeyX') {
     if (cell) decide([cell.it], 'drop');
-  } else if (k === 's' || k === 'S') {
+  } else if (code === 'KeyS') {
     if (cell) decide([cell.it], 'keep');
-  } else if (k === 'u' || k === 'U') {
+  } else if (code === 'KeyU') {
     if (cell) decide([cell.it], 'none');
-  } else if (k === 'j' || k === 'ArrowRight') {
+  } else if (code === 'KeyJ' || k === 'ArrowRight') {
     e.preventDefault(); select(C.sel + 1);
-  } else if (k === 'k' || k === 'ArrowLeft') {
+  } else if (code === 'KeyK' || k === 'ArrowLeft') {
     e.preventDefault(); select(C.sel - 1);
   } else if (k === 'ArrowDown') {
     e.preventDefault(); if ($('loupe').open) select(C.sel + 1); else rowStep(1);

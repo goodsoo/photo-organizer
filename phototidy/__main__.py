@@ -1,6 +1,6 @@
 """CLI: python -m phototidy {serve|scan|analyze|judge-export|judge-import|undo-batch}
 
-이번 단계(T1)는 scan 만 동작. 나머지는 자리만 있다.
+scan · serve · undo-batch 동작. 나머지는 자리만 있다.
 """
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from . import preflight
 from .db import open_db
 from .scan import scan_into_db
 
-PENDING = ("serve", "analyze", "undo-batch")
+PENDING = ("analyze",)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -35,7 +35,93 @@ def build_parser() -> argparse.ArgumentParser:
     ji.add_argument("--root", required=True)
     ji.add_argument("--batch", required=True)
     ji.add_argument("--file", required=True)
+    sv = sub.add_parser("serve", help="화면 서버 시작(127.0.0.1, 실행마다 토큰)")
+    sv.add_argument("--port", type=int, default=8765)
+    sv.add_argument("--root", default=None, help="시작하면서 고정할 루트(생략하면 화면에서 고름)")
+    sv.add_argument("--no-browser", action="store_true", help="브라우저를 열지 않음(BROWSER=none 과 같음)")
+    ub = sub.add_parser("undo-batch", help="이동 묶음 되돌리기(DB 가 없거나 깨졌으면 매니페스트만으로)")
+    ub.add_argument("--root", required=True)
+    ub.add_argument("--batch", required=True)
+    ub.add_argument("--manifest-only", action="store_true", help="DB 를 쓰지 않고 매니페스트만으로")
     return ap
+
+
+def cmd_serve(a: argparse.Namespace) -> int:
+    import os
+    import webbrowser
+
+    from .server import ApiError, Server
+    try:
+        srv = Server(a.port, try_next=0 if a.port == 0 else 10)
+    except OSError as e:
+        print(f"중단: 포트를 열 수 없음 ({e})", file=sys.stderr)
+        return 1
+    if a.root:
+        try:
+            res = srv.app.set_root(a.root, confirm=True, force_lock=False)
+        except ApiError as e:
+            print(f"중단: {e.message}", file=sys.stderr)
+            srv.close()
+            return 1
+        blocks = [w["text"] for w in res["preflight"]["warnings"] if w["level"] == "block"]
+        if blocks:
+            for b in blocks:
+                print(f"중단: {b}", file=sys.stderr)
+            srv.close()
+            return 1
+    url = srv.url + "#/start"
+    print(url, flush=True)
+    if not a.no_browser and os.environ.get("BROWSER", "").lower() not in ("none", "false", "0"):
+        try:
+            webbrowser.open(url)
+        except Exception:                              # noqa: BLE001
+            pass
+    import signal
+
+    def _stop(signum, frame):                          # 터미널 창 닫기·kill 에도 LOCK 을 풀고 끝낸다(P9)
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGHUP, _stop)
+    signal.signal(signal.SIGINT, _stop)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.close()
+    return 0
+
+
+def cmd_undo_batch(a: argparse.Namespace) -> int:
+    from . import moves
+    lk = preflight.acquire_lock(a.root)
+    if not lk.ok:
+        print(f"중단: LOCK {lk.status} {lk.info}", file=sys.stderr)
+        return 1
+    try:
+        res = None
+        if not a.manifest_only:
+            try:
+                db = open_db(a.root)
+            except Exception as e:                     # noqa: BLE001
+                print(f"DB 를 열 수 없어 매니페스트로 되돌립니다: {e}", file=sys.stderr)
+                db = None
+            if db is not None:
+                try:
+                    if db.conn().execute("SELECT 1 FROM moves WHERE batch=? LIMIT 1", (a.batch,)).fetchone():
+                        res = moves.undo_batch(db, a.root, a.batch)
+                finally:
+                    db.close()
+        if res is None:
+            mp = moves.manifest_path(a.root, a.batch)
+            if not mp.exists():
+                print(f"중단: 매니페스트가 없음: {mp}", file=sys.stderr)
+                return 1
+            res = moves.undo_from_manifest(a.root, mp)
+    finally:
+        preflight.release_lock(a.root)
+    print(json.dumps(res.to_dict(), ensure_ascii=False))
+    return 0 if not res.failed else 1
 
 
 def _with_db(root: str, fn, write: bool):
@@ -127,6 +213,10 @@ def main(argv: list[str] | None = None) -> int:
     a = build_parser().parse_args(argv)
     if a.cmd == "scan":
         return cmd_scan(a)
+    if a.cmd == "serve":
+        return cmd_serve(a)
+    if a.cmd == "undo-batch":
+        return cmd_undo_batch(a)
     if a.cmd == "judge-export":
         return cmd_judge_export(a)
     if a.cmd == "judge-import":
