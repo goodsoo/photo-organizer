@@ -1,11 +1,14 @@
 """썸네일: `_organizer/thumbs/<id%256>/<id>.jpg` 긴 변 1024 한 벌(EXIF 회전 반영). 320 은 요청 시 1024 에서.
 
+macOS 에선 HEIC·JPEG 를 ImageIO(CGImageSourceCreateThumbnailAtIndex)로 축소 디코딩해 바로 JPEG 로 쓴다
+(pillow-heif 전체 디코딩 대비 수 배 빠름, F7). 실패하거나 macOS 가 아니면 Pillow 경로:
 HEIC = pillow-heif(Image.open), JPEG = draft(디코딩 단계 축소). 동영상·RAW 단독은 회색 자리표시.
 """
 from __future__ import annotations
 
 import io
 import os
+import sys
 from pathlib import Path
 from typing import Callable, Iterable
 
@@ -15,6 +18,11 @@ from . import config
 from .common import (abs_path, cancelled, ensure_tables, mark_step, pending_items, pool_map)
 
 _heif_ready = False
+
+# ImageIO 빠른 경로 대상(알파 없는 사진 형식만 — PNG 등은 Pillow 로 흰 바탕 합성)
+_IMAGEIO_EXTS = frozenset({".heic", ".heif", ".hif", ".jpg", ".jpeg"})
+_IMAGEIO_QUALITY = 0.7                  # Pillow quality=85 의 약 1.2배 크기(F7 측정, 0.82 면 약 1.4배)
+_imageio_ok: bool | None = None         # None = 아직 import 시도 전, False = 쓸 수 없음
 
 
 def _init_heif() -> None:
@@ -53,6 +61,65 @@ def decode_thumb(src: str, edge: int = config.THUMB_LONG_EDGE) -> Image.Image:
         return _flatten(im)
 
 
+def _imageio_available() -> bool:
+    """macOS + pyobjc Quartz 가 있을 때만. 워커 프로세스(spawn)에서 처음 부를 때 import 한다."""
+    global _imageio_ok
+    if _imageio_ok is None:
+        _imageio_ok = False
+        if sys.platform == "darwin":
+            try:
+                import objc                                 # noqa: F401
+                import Quartz                               # noqa: F401
+                _imageio_ok = True
+            except Exception:                               # noqa: BLE001
+                pass
+    return _imageio_ok
+
+
+def imageio_thumb_to_jpeg(src: str, dst: str, edge: int = config.THUMB_LONG_EDGE) -> bool:
+    """ImageIO 로 회전 반영된 축소본(긴 변 ≤ edge, 확대 안 함)을 만들어 dst 에 JPEG 로 쓴다.
+    성공하면 True, 못 하면 False(dst 는 건드리지 않음 — 호출자가 Pillow 로 폴백)."""
+    if not _imageio_available():
+        return False
+    import objc
+    import Quartz
+    from Foundation import NSURL
+    tmp = dst + ".tmp"
+    with objc.autorelease_pool():
+        url = NSURL.fileURLWithPath_(src)
+        isrc = Quartz.CGImageSourceCreateWithURL(url, {Quartz.kCGImageSourceShouldCache: False})
+        if isrc is None or Quartz.CGImageSourceGetCount(isrc) < 1:
+            return False
+        props = Quartz.CGImageSourceCopyPropertiesAtIndex(isrc, 0, None) or {}
+        w = int(props.get(Quartz.kCGImagePropertyPixelWidth) or 0)
+        h = int(props.get(Quartz.kCGImagePropertyPixelHeight) or 0)
+        if w <= 0 or h <= 0:
+            return False
+        opts = {
+            Quartz.kCGImageSourceCreateThumbnailFromImageAlways: True,
+            Quartz.kCGImageSourceThumbnailMaxPixelSize: min(edge, max(w, h)),   # 작은 원본은 확대 안 함
+            Quartz.kCGImageSourceCreateThumbnailWithTransform: True,            # EXIF 회전 반영
+            Quartz.kCGImageSourceShouldCacheImmediately: True,
+        }
+        img = Quartz.CGImageSourceCreateThumbnailAtIndex(isrc, 0, opts)
+        if img is None:
+            return False
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        out = Quartz.CGImageDestinationCreateWithURL(NSURL.fileURLWithPath_(tmp), "public.jpeg", 1, None)
+        if out is None:
+            return False
+        Quartz.CGImageDestinationAddImage(
+            out, img, {Quartz.kCGImageDestinationLossyCompressionQuality: _IMAGEIO_QUALITY})
+        if not Quartz.CGImageDestinationFinalize(out):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            return False
+    os.replace(tmp, dst)
+    return True
+
+
 def placeholder(ext: str, size=(640, 480)) -> Image.Image:
     im = Image.new("RGB", size, (128, 128, 128))
     d = ImageDraw.Draw(im)
@@ -89,6 +156,12 @@ def thumb_job(job: tuple) -> tuple:
                 return item_id, "missing"
             _save_jpeg(placeholder(ext), dst)
             return item_id, "placeholder"
+        if ext.lower() in _IMAGEIO_EXTS:
+            try:
+                if imageio_thumb_to_jpeg(src, dst):
+                    return item_id, "ok"
+            except Exception:                               # noqa: BLE001  ImageIO 실패 → Pillow
+                pass
         im = decode_thumb(src)
         _save_jpeg(im, dst)
         return item_id, "ok"
