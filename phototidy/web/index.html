@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>하드 사진 정리</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div class="top-row">
+    <span class="app-name">하드 사진 정리</span>
+    <span class="root-path" id="rootPath"></span>
+    <nav class="tabs" aria-label="화면">
+      <a href="#/start" data-tab="start">시작</a>
+      <a href="#/cleanup" data-tab="cleanup">정리 후보</a>
+      <a href="#/people" data-tab="people">사람</a>
+      <a href="#/history" data-tab="history">기록</a>
+    </nav>
+    <button type="button" class="btn quiet small" id="quitBtn" hidden title="앱을 끄고 하드를 뺄 수 있게 합니다">끝내기</button>
+  </div>
+  <div class="band" id="band" hidden>
+    <div class="band-text" id="bandText" role="status"></div>
+    <div class="band-bar"><div class="band-fill" id="bandFill"></div></div>
+    <button type="button" class="btn quiet small" id="bandAction" hidden></button>
+  </div>
+</header>
+
+<main id="view" tabindex="-1"></main>
+
+<div class="basket" id="basket" hidden>
+  <div class="basket-in">
+    <div class="basket-count" id="basketCount"></div>
+    <div class="basket-done" id="basketDone" hidden></div>
+    <span class="muted small" id="moveWhy" hidden></span>
+    <button type="button" class="btn primary" id="moveBtn" disabled>옮기기</button>
+  </div>
+</div>
+
+<dialog class="confirm" id="confirm" aria-labelledby="confirmTitle">
+  <h2 id="confirmTitle"></h2>
+  <div class="cthumbs" id="confirmThumbs" hidden></div>
+  <dl class="kv" id="confirmRows"></dl>
+  <p class="small" id="confirmOther" hidden>다른 탭에서 버림 표시한 사진도 함께 옮겨집니다.</p>
+  <p class="small muted" id="confirmUndo" hidden>기록 탭에서 되돌릴 수 있어요.</p>
+  <p class="err" id="confirmErr" role="alert" hidden></p>
+  <div class="actions">
+    <button type="button" class="btn quiet" id="confirmCancel">취소</button>
+    <button type="button" class="btn primary" id="confirmOk"></button>
+  </div>
+</dialog>
+
+<dialog class="loupe" id="loupe" aria-label="크게 보기">
+  <div class="loupe-img"><img id="loupeImg" alt=""></div>
+  <div class="loupe-side">
+    <div><p class="loupe-rel" id="loupeRel"></p><p class="small muted" id="loupeDir"></p></div>
+    <dl class="kv" id="loupeRows"></dl>
+    <div class="decide" id="loupeDecide"></div>
+    <button type="button" class="btn quiet" id="loupeClose">닫기</button>
+  </div>
+</dialog>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>

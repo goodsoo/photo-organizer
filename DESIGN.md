@@ -345,3 +345,13 @@ M1에 스코프 확장 없음 — 야망은 검증 후 M2에서.
 - **VERDICT:** CEO + ENG CLEARED — 모든 발견이 플랜에 흡수됨, 구현 준비 완료. Design 리뷰는 M3로 연기.
 
 NO UNRESOLVED DECISIONS
+
+---
+
+## phototidy 확장 (2026-12-29)
+
+기존 이벤트 정리기 위에, 하드에 이미 정리된 사진을 **지우지 않고** 후보로 가려내는 앱 `phototidy/`(로컬 웹, 127.0.0.1 + 실행별 토큰)를 더했다. 요약: 하드 안 `_organizer/` 에 SQLite 분석 DB·썸네일·LOCK → 완전 중복·비슷한 사진·스크린샷·흐림·어두움 후보 → `_삭제예정/` 이동(매니페스트로 되돌리기) → 얼굴 군집·이름(xmp 추가만, 백업) → 선택적 Claude 시트 판단(`judge-export`/`judge-import`). 핵심 원칙은 기존과 같다: 원본 불변, ★5 제외, 데이터 손실 불가.
+
+**정본은 `docs/PHOTOTIDY-SPEC.md`** — 구조·스키마·임계값·안전 규칙은 그쪽을 따른다. 이 절은 포인터다.
+
+결정 기록·야간 진행 로그는 저장소 밖 개인 보관함(`2026-12-photo-organizer/autopilot/plan.md`·`LOG.md`)에 있다.

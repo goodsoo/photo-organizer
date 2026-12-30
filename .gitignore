@@ -9,3 +9,7 @@ __pycache__/
 _삭제예정/
 _기타/
 _분류안됨/
+.venv.nosync/
+.models.nosync/
+_organizer/
+*.nosync/

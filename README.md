@@ -1,4 +1,67 @@
-# 📷 사진 이벤트 자동 정리기
+# 하드 사진 정리 (phototidy)
+
+하드에 쌓인 사진에서 지워도 될 후보(완전 중복·비슷한 사진·스크린샷·흐림·어두움)를 찾고, 사람 얼굴을 묶어 이름을 붙인다. **지우지 않고** `_삭제예정/` 으로 옮기며 언제든 되돌릴 수 있다. 정본 명세: `docs/PHOTOTIDY-SPEC.md`.
+
+## 실행
+
+**Spotlight(⌘Space)에서 `사진정리`** — `~/Applications/사진정리.app`. 터미널 창 없이 브라우저 화면이 열리고, 이미 켜져 있으면 그 화면을 다시 연다. 끌 때는 화면 위쪽 **끝내기**(그 뒤 하드를 빼도 됨). 앱 아이콘은 `bin/make-app.sh` 로 만든다(새 맥에서 한 번).
+
+- 처음이라 파이썬 환경(`.venv.nosync`)이 없으면 설치 과정이 보이도록 터미널(`하드사진정리.command`)이 열린다. 켜지 못하면 이유를 알림창으로 보여 주고 기록은 `.state.nosync/server.log`.
+- Claude 판단은 개인 계정 Claude Code 에 "스크린샷 후보 봐줘" — 스킬 `photo-tidy` 가 루트·연도를 알아서 찾는다.
+- **하드 A** = 미러용 두 번째 하드(WD 230710). 아래 "주의"의 rsync 미러 대상이다.
+
+## 첫 사용 순서
+
+하드 연결 → **시작** 탭에서 `/Volumes/<하드>/…/사진` 고르기(다음부턴 "지난번 폴더"로 바로) → 범위에 연도 하나 체크 → **분석** → **정리 후보** → **사람**.
+
+## 안전
+
+- 지우지 않는다: `_삭제예정/` 으로 옮기고(원래 상대경로 유지), **기록** 탭에서 되돌린다.
+- ★5 사진은 후보에서 제외. 원본 파일은 불변.
+- xmp 는 추가만 하고 백업은 `_organizer/xmp-backup/`.
+- 분석 데이터는 하드 안 `_organizer/` 에 둔다(LOCK 포함).
+
+## 주의
+
+- 하드 A 로 rsync 미러할 때 `_organizer`·`_삭제예정` 도 복사된다(원치 않으면 제외). 단 `rsync --delete` 로 `_삭제예정` 을 제외하면, 옮긴 사진이 원위치에서 사라졌으니 하드 A 쪽 사본이 지워질 수 있다 — 되돌릴 가능성이 있는 동안엔 `--delete` 를 쓰지 않거나 `_삭제예정` 을 같이 복사한다.
+- osxphotos 로 다시 export 하면 사이드카(xmp)가 덮어써져 앱이 쓴 이름이 사라질 수 있다.
+- xmp 에 이름을 기록한 뒤 얼굴 지정을 거절해도 xmp 이름은 남는다(기록 탭에서 되돌리기).
+- 별점 1~4 사진은 일괄 버림에서 빠진다(안전 쪽 선택).
+- 완전중복은 정보(인물·위치·RAW·편집본·라이브 영상)가 많은 사본을 남겨요. 그래서 이벤트 폴더 쪽 사본이 버림 후보가 될 수도 있어요.
+- 이름(인물)은 xmp 에 기록한 뒤에 폴더 이름을 바꾸는 게 안전하다. 기록 전에 바꾸면 앱이 붙인 확정 이름이 "제안"으로 내려가 다시 확인해야 한다(결정은 이어지지 않음).
+- 분석이 도는 동안엔 옮기기·xmp 기록·되돌리기를 할 수 없다(버림/남김 표시는 된다).
+- Finder 로 사진을 **원래 폴더로** 되돌리면 다음에 앱을 열 때 함께 옮겨졌던 영상·xmp 도 원위치로 돌아와요(같은 이름이 있으면 번호가 붙고 기록 탭에 경고). 다른 폴더로 꺼내면 함께 옮겨졌던 영상·xmp 는 `_삭제예정` 에 남으니 기록 탭 경고를 보고 직접 옮기세요.
+
+## 얼굴 모델
+
+InsightFace `buffalo_l`(앱 폴더 `.models.nosync/`, iCloud 동기화 제외). 없는 맥에서는 사람 탭의 "모델 받기"가 `https://github.com/deepinsight/insightface/releases/download/model-zoo/buffalo_l.zip` 을 받아 푼다. 가중치 라이선스는 "non-commercial research only" — 개인 사진 정리 용도로 쓴다(2026-12-30 캡틴 OK).
+
+## Claude 판단
+
+스크린샷·문서 후보를 Claude 가 시트로 보고 지울 만한지 제안한다. 스킬 `skills/photo-tidy` 는 `~/.claude/skills/photo-tidy` 로 링크돼 있다. 개인 계정 Claude Code 에서만 쓴다(회사 `~/.claude-b` 아님). 사진 이미지가 Claude 로 전송되므로 보내기 전 장수를 한 번 확인한다.
+
+## 외부 다운로드
+
+- 패키지(`requirements.txt`, PyPI): pillow, pillow-heif, numpy, scikit-learn, onnxruntime, insightface, pyobjc-framework-Vision, pyobjc-framework-Quartz, pytest
+- 파이썬 3.14 / uv(없으면 `brew install uv`)
+- 얼굴 모델 zip(위 URL, 선택)
+
+## CLI
+
+```bash
+PY=.venv.nosync/bin/python; R="/Volumes/<하드>/…/사진"
+$PY -m phototidy scan --root "$R" --scope 2025
+$PY -m phototidy judge-export --root "$R" --scope 2025 --limit 200
+$PY -m phototidy judge-import --root "$R" --batch <batch> --file verdicts.json
+$PY -m phototidy undo-batch --root "$R" --batch <batch>
+```
+
+(분석 단계는 화면의 **분석** 버튼. `serve --root "$R"` 로 루트를 고정해 시작할 수도 있다.)
+
+---
+
+# 사진 이벤트 자동 정리기 (기존 도구)
+
 
 흩어진 수천~수만 장의 사진을 **사람이 기억하는 이벤트 단위**로 자동 정리한다
 (`2021-09-17_175628`). 거창한 AI 없이 **촬영시각의 시간 간격**만으로 이벤트를
