@@ -354,4 +354,4 @@ NO UNRESOLVED DECISIONS
 
 **정본은 `docs/PHOTOTIDY-SPEC.md`** — 구조·스키마·임계값·안전 규칙은 그쪽을 따른다. 이 절은 포인터다.
 
-결정 기록: archive `/Users/angel/Library/Mobile Documents/com~apple~CloudDocs/archive/personal/_archive/2026-12-photo-organizer/autopilot/plan.md` (§13 > §12 > 본문), 야간 진행 `…/autopilot/LOG.md`.
+결정 기록·야간 진행 로그는 저장소 밖 개인 보관함(`2026-12-photo-organizer/autopilot/plan.md`·`LOG.md`)에 있다.

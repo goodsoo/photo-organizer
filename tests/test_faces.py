@@ -16,10 +16,8 @@ from phototidy import config, faces, xmp
 from phototidy.scan import scan_into_db
 from tests.conftest import make_image
 
-SPIKE = Path(os.environ.get(
-    "PHOTOTIDY_SPIKE",
-    "/private/tmp/claude-501/-Users-angel-Library-Mobile-Documents-com-apple-CloudDocs-brain/"
-    "3bf8ce34-2caf-4c04-bf18-3bcfe908fb1d/scratchpad/spike"))
+# 모델 사본·공개 얼굴 샘플이 있는 폴더(models/, downloads/faces/). 없으면 모델 테스트는 건너뛴다.
+SPIKE = Path(os.environ.get("PHOTOTIDY_SPIKE") or "/nonexistent-phototidy-spike")
 MODELS = SPIKE / "models"
 SAMPLES = SPIKE / "downloads" / "faces"
 HAVE_MODEL = faces.model_ready(models_root=MODELS) and SAMPLES.is_dir()

@@ -25,7 +25,7 @@
 - 기존 `app.py`·`organize.py`·`review_similar.py`·`사진정리.command` 수정(복사 모드는 그대로 — 회귀 방지). 기존 `app.py` 의 보안 구멍(감사 3.4)은 TODOS 에 남긴다.
 - 지도, 장면별 폴더 이동, 요약 전용 화면, 덤프 복사 화면 이식, 임계값 재보정 화면, 인물 별칭, 눈 감음 판정.
 - 장면 라벨을 xmp 에 쓰기(DB 에만). **장면 설명(Claude)·장면 라벨 화면은 이번 범위 밖**: Apple Vision 라벨은 DB 에만 두고 스크린샷 판정에만 쓴다. README '보류한 것'에 기록.
-- 파일 영구 삭제(이동만), iCloud/사진 앱 연결(Pro = 회사 맥, 캡틴 금지), 동영상 내용 분석, 원본 파일 쓰기.
+- 파일 영구 삭제(이동만), iCloud/사진 앱 연결(이 앱은 외장하드만 다룬다), 동영상 내용 분석, 원본 파일 쓰기.
 - Claude API 키 경로(키 없음) — TODOS.
 - "Claude 에게 물어보기" 표시 기능(대상은 이유 기준만). 시작 탭의 "지난 기록 요약 숫자". 다크 모드. 웹폰트 번들.
 - DBSCAN 30,000 얼굴 분할(TODOS). 모델 체크섬 검증(TODOS).
@@ -271,8 +271,8 @@ ThreadingHTTPServer + 정적 파일 + JSON API(§10). P8 적용. 사람 API 는 
 
 ## 13. 결정 필요 (README '캡틴이 정할 것' 후보)
 
-1. InsightFace 가중치("non-commercial research only")를 개인 사진 정리에, 회사 맥(Pro)에서 써도 되나 — 개인 정리가 'non-commercial research' 에 드는지 근거 없음 — 캡틴 판단. (앱은 버튼 누를 때만 받음.)
-2. Pro=회사 맥·개인 사진 iCloud 연결 금지 규칙을 brain 에 기록할까 — 제안: 기록(brain 쓰기는 캡틴 확인 후).
+1. InsightFace 가중치("non-commercial research only") 사용 — 2026-12-30 캡틴 결정: 개인 사진 정리 용도로 쓴다.
+2. 실행 맥 규칙 기록 — 2026-12-30 결정: 이 앱은 외장하드 정리용, iCloud 사진 정리는 별도(개인 메모에 기록).
 
 ## 14. 덮어써진 본문 (옛 문장 — 따르지 않음)
 
