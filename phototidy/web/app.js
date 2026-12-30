@@ -117,6 +117,7 @@ let route = 'start';
 let bandDismissed = false; // 분석 끝 띠: 정리 후보 탭에 들어가면 접고, 다음 분석이 시작되면 다시 연다
 
 async function pollState() {
+  if (quitDone) return;
   try {
     S = await api('/api/state');
   } catch {
@@ -147,8 +148,21 @@ function paintJobLocks() {
   });
 }
 
+// 끝내기: 서버를 끄고 LOCK·DB 를 닫는다 → 하드를 빼도 된다.
+let quitDone = false;
+$('quitBtn').onclick = async () => {
+  try {
+    await api('/api/quit', {});
+    quitDone = true;
+    renderBand();
+  } catch (e) {
+    alert(e.message);
+  }
+};
+
 function renderTop() {
   $('rootPath').textContent = S?.root || '';
+  $('quitBtn').hidden = !S?.can_quit || quitDone;
   document.querySelectorAll('.tabs a').forEach((a) => {
     if (a.dataset.tab === route) a.setAttribute('aria-current', 'page');
     else a.removeAttribute('aria-current');
@@ -162,16 +176,21 @@ function renderBand() {
   band.classList.remove('problem');
   act.hidden = true;
   act.onclick = null;
+  if (quitDone) {
+    band.hidden = false;
+    text.innerHTML = '<b>앱을 껐어요.</b> 이제 하드를 빼도 돼요. 다시 쓰려면 사진정리 앱을 여세요. 이 탭은 닫아도 돼요.';
+    return;
+  }
   if (tokenBad) {
     band.hidden = false;
     band.classList.add('problem');
-    text.innerHTML = '<b>이 탭에는 접속 토큰이 없습니다.</b> 터미널에 나온 주소로 다시 여세요.';
+    text.innerHTML = '<b>지난 실행의 탭이에요.</b> 사진정리 앱을 다시 열면 새 탭이 열려요. 이 탭은 닫아도 돼요.';
     return;
   }
   if (serverDown) {
     band.hidden = false;
     band.classList.add('problem');
-    text.innerHTML = '<b>앱 서버가 꺼졌습니다.</b> 하드사진정리.command 를 다시 열면 이어서 분석합니다.';
+    text.innerHTML = '<b>앱이 꺼져 있어요.</b> 사진정리 앱을 다시 열면 이어서 할 수 있어요.';
     return;
   }
   if (S?.offline) {

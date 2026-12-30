@@ -71,6 +71,15 @@ def cmd_serve(a: argparse.Namespace) -> int:
             return 1
     url = srv.url + "#/start"
     print(url, flush=True)
+    # 실행 표시: 아이콘 실행기(bin/launch.sh)가 이미 켜진 앱이면 새로 띄우지 않고 이 주소를 연다.
+    running = srv.app.state_dir / "running.json"
+    try:
+        srv.app.state_dir.mkdir(parents=True, exist_ok=True)
+        tmp = running.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"pid": os.getpid(), "url": url}), "utf-8")
+        os.replace(tmp, running)
+    except OSError:
+        pass
     if not a.no_browser and os.environ.get("BROWSER", "").lower() not in ("none", "false", "0"):
         try:
             webbrowser.open(url)
@@ -83,12 +92,18 @@ def cmd_serve(a: argparse.Namespace) -> int:
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGHUP, _stop)
     signal.signal(signal.SIGINT, _stop)
+    srv.app.on_quit = lambda: os.kill(os.getpid(), signal.SIGTERM)   # 화면 "끝내기"
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         srv.close()
+        try:
+            if json.loads(running.read_text("utf-8")).get("pid") == os.getpid():
+                running.unlink()
+        except (OSError, ValueError):
+            pass
     return 0
 
 

@@ -686,3 +686,20 @@ def test_app_js_cluster_header_and_license_contrast():
     panel = _re.search(r"--panel: (#[0-9A-Fa-f]{6})", css).group(1)
     a, b = sorted((lum(ink), lum(panel)))
     assert (b + 0.05) / (a + 0.05) >= 4.5
+
+
+# ---------------------------------------------------------------- 끝내기 버튼
+
+
+def test_quit_needs_token_and_calls_on_quit(server, client):
+    import threading
+    st, d = client.get("/api/state")
+    assert d["can_quit"] is False
+    assert client.post("/api/quit")[0] == 409            # serve 밖(on_quit 없음)에선 끌 수 없음
+    fired = threading.Event()
+    server.app.on_quit = fired.set
+    assert client.get("/api/state")[1]["can_quit"] is True
+    assert client.post("/api/quit", token=None)[0] == 401
+    st, d = client.post("/api/quit")
+    assert st == 200 and d["ok"] is True
+    assert fired.wait(3)

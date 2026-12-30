@@ -4,23 +4,15 @@
 
 ## 실행
 
-더블클릭: `/Users/angel/Library/Mobile Documents/com~apple~CloudDocs/projects/photo-organizer/.claude/worktrees/night-2026-12-29/하드사진정리.command`
-(브랜치 `night/2026-12-29` — 아직 main 에 안 합쳐짐.) 터미널이면:
+**Spotlight(⌘Space)에서 `사진정리`** — `~/Applications/사진정리.app`. 터미널 창 없이 브라우저 화면이 열리고, 이미 켜져 있으면 그 화면을 다시 연다. 끌 때는 화면 위쪽 **끝내기**(그 뒤 하드를 빼도 됨). 앱 아이콘은 `bin/make-app.sh` 로 만든다(새 맥에서 한 번).
 
-```bash
-cd "/Users/angel/Library/Mobile Documents/com~apple~CloudDocs/projects/photo-organizer/.claude/worktrees/night-2026-12-29" && ./하드사진정리.command
-```
-
-첫 실행은 `.venv.nosync`(파이썬 3.14)를 만들어 패키지를 설치한다. 터미널에 `http://127.0.0.1:…/?t=토큰` 주소가 나오고 브라우저가 열린다(실행마다 토큰이 바뀜 — 예전 탭은 새로 열어야 함).
-
-- **첫 실행은 설치로 몇 분 걸린다.** 실패하면 그 터미널 창의 메시지를 그대로 Claude 에게 보여 주세요.
+- 처음이라 파이썬 환경(`.venv.nosync`)이 없으면 설치 과정이 보이도록 터미널(`하드사진정리.command`)이 열린다. 켜지 못하면 이유를 알림창으로 보여 주고 기록은 `.state.nosync/server.log`.
+- Claude 판단은 개인 계정 Claude Code 에 "스크린샷 후보 봐줘" — 스킬 `photo-tidy` 가 루트·연도를 알아서 찾는다.
 - **하드 A** = 미러용 두 번째 하드(WD 230710). 아래 "주의"의 rsync 미러 대상이다.
-- **Claude 판단 스킬은 앱을 켠 채로 써도 된다.** 같은 맥에서 앱이 LOCK 을 잡고 있어도 `judge-export`/`judge-import` 는 함께 돈다(다른 맥이 쓰는 중이면 중단).
-- **디스크 여유**: 앱 폴더의 얼굴 모델 시험 사본 `.models-testcopy.nosync/`(약 2.4GB)는 지워도 된다. 이름을 `.models.nosync` 로 바꾸면 모델 받기 없이 바로 얼굴 분석이 된다 — 그렇게 쓸지는 라이선스(아래 "얼굴 모델")를 보고 캡틴이 판단.
 
 ## 첫 사용 순서
 
-하드 연결 → **시작** 탭에서 `/Volumes/<하드>/…/사진` 고르기 → 범위에 연도 하나 체크 → **분석** → **정리 후보** → **사람**(얼굴 모델 받기는 선택).
+하드 연결 → **시작** 탭에서 `/Volumes/<하드>/…/사진` 고르기(다음부턴 "지난번 폴더"로 바로) → 범위에 연도 하나 체크 → **분석** → **정리 후보** → **사람**.
 
 ## 안전
 
@@ -40,24 +32,13 @@ cd "/Users/angel/Library/Mobile Documents/com~apple~CloudDocs/projects/photo-org
 - 분석이 도는 동안엔 옮기기·xmp 기록·되돌리기를 할 수 없다(버림/남김 표시는 된다).
 - Finder 로 사진을 **원래 폴더로** 되돌리면 다음에 앱을 열 때 함께 옮겨졌던 영상·xmp 도 원위치로 돌아와요(같은 이름이 있으면 번호가 붙고 기록 탭에 경고). 다른 폴더로 꺼내면 함께 옮겨졌던 영상·xmp 는 `_삭제예정` 에 남으니 기록 탭 경고를 보고 직접 옮기세요.
 
-## 얼굴 모델 (선택)
+## 얼굴 모델
 
-InsightFace `buffalo_l`. 라이선스 원문:
+InsightFace `buffalo_l`(앱 폴더 `.models.nosync/`, iCloud 동기화 제외). 없는 맥에서는 사람 탭의 "모델 받기"가 `https://github.com/deepinsight/insightface/releases/download/model-zoo/buffalo_l.zip` 을 받아 푼다. 가중치 라이선스는 "non-commercial research only" — 개인 사진 정리 용도로 쓴다(2026-12-30 캡틴 OK).
 
-> The pretrained models provided with this library are for non-commercial research only
-> For open-sourced face recognition models (e.g., buffalo_l package), please contact recognition-oss-pack@insightface.ai for licensing.
+## Claude 판단
 
-사람 탭의 "모델 받기"가 `https://github.com/deepinsight/insightface/releases/download/model-zoo/buffalo_l.zip` 을 받아 워크트리의 `.models.nosync/` 에 푼다. 크기는 약 280MB(추정, 미확인). 개인 사용 범위에서만 쓴다.
-
-## Claude 판단 (선택)
-
-스크린샷·문서 후보를 Claude 가 시트로 보고 지울 만한지 제안한다. 캡틴이 직접 한 번 설치:
-
-```bash
-ln -s "/Users/angel/Library/Mobile Documents/com~apple~CloudDocs/projects/photo-organizer/.claude/worktrees/night-2026-12-29/skills/photo-tidy" ~/.claude/skills/photo-tidy
-```
-
-개인 계정 Claude Code 에서만 쓴다(회사 `~/.claude-b` 아님). 사진 이미지가 Claude 로 전송되므로 보내기 전 장수를 확인한다. 절차는 `skills/photo-tidy/SKILL.md`.
+스크린샷·문서 후보를 Claude 가 시트로 보고 지울 만한지 제안한다. 스킬 `skills/photo-tidy` 는 `~/.claude/skills/photo-tidy` 로 링크돼 있다. 개인 계정 Claude Code 에서만 쓴다(회사 `~/.claude-b` 아님). 사진 이미지가 Claude 로 전송되므로 보내기 전 장수를 한 번 확인한다.
 
 ## 외부 다운로드
 

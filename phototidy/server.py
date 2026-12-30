@@ -97,6 +97,7 @@ class App:
         self.job: JobRunner | None = None
         self.reconcile: list[dict] = []
         self.mutex = threading.RLock()
+        self.on_quit = None                             # serve 가 채움(화면 "끝내기" → 프로세스 종료)
         self._counts = (0.0, None)
 
     # ------------------------------------------------------------ 루트
@@ -329,6 +330,7 @@ class App:
                 "preflight": self.preflight, "job": job, "has_db": self.db is not None,
                 "analyzed": self.analyzed(),
                 "offline": off, "counts": counts, "model_ready": self.model_ready(),
+                "can_quit": self.on_quit is not None,
                 "features": {"moves": load_moves() is not None, "faces": load_faces() is not None}}
 
     # ------------------------------------------------------------ 폴더 목록
@@ -1124,6 +1126,15 @@ def make_handler(app: App):
                 if app.job:
                     app.job.cancel()
                 return self._json(200, {"job": app.job.snapshot() if app.job else None})
+            if p == "/api/quit":
+                # 화면의 "끝내기" — 터미널 없이 켠 앱을 끄고 LOCK·DB 를 닫아 하드를 뺄 수 있게 한다.
+                if app.job and app.job.running():
+                    raise ApiError(409, "job_running", "분석 중에는 끌 수 없어요. 먼저 분석을 멈추세요")
+                if app.on_quit is None:
+                    raise ApiError(409, "no_quit", "이 실행 방식에서는 화면에서 끌 수 없어요")
+                with app.mutex:                          # 옮기기·xmp 쓰기가 끝난 뒤에 끈다
+                    threading.Timer(0.3, app.on_quit).start()
+                return self._json(200, {"ok": True})
             if p == "/api/decide":
                 return self._json(200, app.decide(b.get("ids"), b.get("state"), bool(b.get("bulk"))))
             if p == "/api/decide-group":
